@@ -1,0 +1,42 @@
+Mistral-5-Nano-TP2 (the Plus engine for Mistral 5 Nano — NemoChonk-Nano-95B-A7B-Preview)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+Mistral 5 Ecosystem Open-Weight License (the checkpoint's LICENSE.md): no checkpoint file is copied into this
+  repository; tekken.json is read from the checkpoint at run time (mistralai/NemoChonk-Nano-95B-A7B-Preview @ 734979ee).
+
+This product includes code ported from or written after:
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
+    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10, the MMA
+    fragment layout of engine/src/kernels/gemm/gemm_prim.cuh and the prefill tile of gemm_e8_pf.cuh Pico's
+    measurements and design on GB10 (the findings, no code).
+  mistral_common 2.0.0rc1 (github.com/mistralai/mistral-common), Apache-2.0, Copyright Mistral AI — the OpenAI request
+    conversion, the v15 normalizer, validator and instruct encoder ported to server/m5n_proto/encoding.py; the tekken
+    file format and id layout read by server/m5n_proto/tekken.py; the image preprocessing (ImageEncoder,
+    transform_image) ported to server/media.py.
+  OpenCV (github.com/opencv/opencv, imgproc/src/resize.cpp), Apache-2.0, Copyright OpenCV team — cv2.resize INTER_AREA
+    for float images (the area and linear paths, their rounding), written again in numpy in server/media.py.
+  Mistral5-NemoChonk-Preview vLLM fork (github.com/mistral/Mistral5-NemoChonk-Preview @ 16916ca8), Apache-2.0,
+    Copyright contributors to the vLLM project — the reasoning / tool-call parser (vllm/parser/mistral.py on
+    vllm/parser/engine/) ported to server/chat_model.py Parser; argument typing (vllm/tool_parsers/utils.py) through
+    the common server/proto/glm47.py;
+    the vision reference tools/ref/m5n_vision_ref.py copies pixtral.py's pack_image_patches, precompute_freqs_cis_2d,
+    _apply_rotary_emb_vit_complex, get_sub_grids / PatchMerger.permute and _make_merge_indices
+    (vllm/model_executor/models/pixtral.py);
+    the DSA Triton kernels (sparse_mqa_fp8_cache.py, indexer.py, sparse_mqa_triton.py) copied verbatim into
+    engine/tests/fork_dsa.py as the op reference of engine/tests/test_dsa.py.
+  FlashInfer (github.com/flashinfer-ai/flashinfer @ d91c6437, 0.7.8), Apache-2.0, Copyright the FlashInfer team —
+    the routed experts' arithmetic that the fork calls (written anew after it, no code copied): the MXFP8 scale rule of
+    mxfp8_quantize (quantization_cute_dsl_utils.py float_to_ue8m0_fast) and the non-gated ClampedRelu2 FC1 epilogue of
+    the swap-AB CuTe MoE (fused_moe/cute_dsl/blackwell/moe_swap_ab_kernel.py) — engine/src/kernels/expert/lat_a8.cuh.
+
+The model's math (docs/model.md) and the reference forward (tools/ref/m5n_ref.py) are written from Mistral's vLLM fork @
+16916ca8 (vllm/models/mistral/mistral_large5/nvidia/, Apache-2.0), cross-checked with upstream vLLM @ 9c57e68c97
+(vllm/models/nemotron_shortcut, Apache-2.0).
+
+Not part of this repository (fetched by ./start.sh download, each under its own license):
+  the model weights — mistralai/NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Ecosystem Open-Weight License).

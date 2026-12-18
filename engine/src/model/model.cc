@@ -1,0 +1,877 @@
+// model.cc — the Mistral 5 Nano engine on this rank (contract: model.h): weights, buffers, caches (core/cache), the
+// step's host inputs and scheduling (eager base; derived: the decode path's step graph with prefetches and parts,
+// prefill lanes), the GDP verify records, the drafter hooks, the memory bounds (plan.md §7).
+//
+// Decided here (S3, 12-18):
+//   · caches (KV FP8, split by position — dsa.md): a DSA layer's 528-byte KV rows and its indexer keys (64-token blocks
+//     of 8448 B) live on the owner of their 256-token page (rank (t >> 8) & 1), each rank's pages contiguous a slot
+//     (core/cache split kinds: the slot stride a whole number of pages); the GDP state blobs (S + conv, 443,904 B a
+//     layer a slot) with record-mode verify rows (core/cache.h: commit stores keep, the next verify / step replays it).
+//     A token: 8 × (528 + 132) / 2 = 2,640 B a rank; a slot's GDP state 13.55 MiB + records 5.44 MiB a rank, at start.
+//   · DSA under the split: each rank attends all 16 heads over the selected tokens it owns → fp32 partial + lse, both
+//     ranks' gathered (16 KiB + 64 B a row) and merged exactly on both → wo replicated (the reference's one GEMM, no
+//     all-reduce). The lists: each rank's top-2048 of its own tokens gathered (16 KiB a row), the exact merge.
+//   · lm_head logits fp32 (bf16 MMA, fp32 sums: the official head_dtype float32).
+//   · memory (plan.md §7): step graphs at most graph_cap (LRU; none below the hard floor), the warm-up's graphs counted
+//     and the rest reserved by the post-load check; every workspace and slot state made at start; taps (tests) only
+//     beyond that.
+#include "model/model.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <malloc.h>
+#include <type_traits>
+
+#include "core/iface.h"
+#include "core/log.h"
+#include "core/mem.h"
+#include "core/stage.h"
+#include "kernels/misc/misc.h"
+#include "model/layer.h"
+#include "model/patches.h"
+
+namespace PLUS_NS {
+
+namespace {
+constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
+// idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
+// bound only sizes the grid / workspace and picks among paths that give the same list — dsa.md)
+int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
+template <class T>
+T* dmalloc(size_t n) {
+  void* p = nullptr;
+  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  return static_cast<T*>(p);
+}
+}  // namespace
+
+Engine::Engine(const EngineCfg& c) : c_(c) {
+  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.ndraft < 1 || c_.ndraft > kMtpDrafts)
+    qlog::fail("model", "config: %d slots, ctx %ld, %d rows, %d logit rows, %d drafts", c_.slots, c_.ctx, c_.max_rows,
+               c_.logit_rows, c_.ndraft);
+  c_.logit_rows = std::max(c_.logit_rows, c_.slots);
+  const double mem0 = mem_available_gib(false);
+  CUDA_CHECK(cudaSetDevice(0));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
+  qlog::info("model", "rank %d · patches: %s", c_.rank, patch::active().c_str());
+  w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
+  comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
+  pc_ = std::make_unique<CommP>(*comm_);
+  W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
+
+  // ---- workspaces (load time, whatever the patch state)
+  const int MR = c_.max_rows;
+  gws_ = gemm_ws_alloc(MR, 6144, 6144);
+  msc_ = moe_scratch(MR);
+  dsa_ws_ = dmalloc<uint8_t>(dsa_ws_bytes());
+
+  // ---- caches
+  if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
+  cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank);
+  k_kv_ = cache_->pos_kind("dsa_kv", kDsaRow, kDsaLayers, 1, kDsaPage, 2);
+  // keys: one row = a 64-token block (64 × 128 e4m3 in MMA order + 64 fp32 scales), 4 rows a 256-token page
+  k_keys_ = cache_->pos_kind("dsa_keys", size_t(64) * kIdxKeyRow, kDsaLayers, 64, kDsaPage / 64, 2);
+  k_gdp_ = cache_->state_kind("gdp", gdp_state_bytes(), kGdpLayers, 0, gdp_rec_row_bytes(), kGdpRecRows);
+  {  // the indexer's select workspace: at least one row at the context, else what idx_ws_mib allows (it runs passes)
+    const size_t one = idx_ws_bytes(1, int(c_.ctx + kSlack), 2, true);
+    idx_ws_bytes_ = std::max(one, std::min(idx_ws_bytes(MR, int(c_.ctx + kSlack), 2, true), c_.idx_ws_mib << 20));
+    k_idxws_ = cache_->workspace("idx_select", idx_ws_bytes_, 1, 1);
+  }
+#if M5N_MTP
+  if (c_.mtp) {  // the drafter: its caches with the target's (model/mtp.h, the mtp stream; GLM-5.3-Flash's frame)
+    MtpCfg mc;
+    mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.slack = kSlack, mc.ndraft = c_.ndraft;
+    MtpShared sh;
+    sh.embed = W_.embed, sh.vocab_off = c_.rank * kVocabHalf, sh.vocab_rows = kVocabHalf, sh.vocab = kVocab;
+    sh.head = &W_.head, sh.comm = pc_.get(), sh.s = s_;
+    mtp_ = new Mtp(mc, sh);
+    mtp_->declare(*cache_);
+  }
+#else
+  if (c_.mtp) qlog::warn("mtp", "the drafter (model/mtp.cc) is not in this build: no drafts");
+#endif
+  if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on both ranks;
+                // kv_pool_init sizes it by the free memory (the server)
+    const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);
+    size_t want = cache_->need(c_.ctx) * c_.slots + 16;
+    if (double(want) * 2 / 1024 > double(std::min(f[0], f[1])) - 20.0)
+      want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
+    if (!pool_->resize(want)) qlog::fail("kv pool", "%zu chunks", want);
+  }
+  cache_->ready(s_);
+  idx_ws_ = cache_->ws(k_idxws_, 0);
+#if M5N_MTP
+  if (mtp_) mtp_->bind(*cache_);
+#endif
+  kv_.resize(kDsaLayers), keys_.resize(kDsaLayers);
+  for (int l = 0; l < kDsaLayers; l++) {
+    // this rank's rows: local index u of slot s at base + s · stride + u · row (core/cache: a split kind's local pages
+    // contiguous a slot, the slot stride a whole number of pages)
+    const long p_own = long(kDsaPage) * c_.rank;
+    DsaKv& v = kv_[l];
+    v.kv = cache_->row_at(k_kv_, l, 0, p_own), v.rank = c_.rank, v.nrank = 2;
+    DsaKeys& k = keys_[l];
+    k.keys = cache_->row_at(k_keys_, l, 0, p_own), k.rank = c_.rank, k.nrank = 2;
+    if (c_.slots > 1) {
+      const long long st = cache_->row_at(k_kv_, l, 1, p_own) - v.kv;
+      const long long sk = cache_->row_at(k_keys_, l, 1, p_own) - k.keys;
+      if (st % kDsaRow || sk % (64L * kIdxKeyRow)) qlog::fail("model", "DSA cache strides %lld / %lld", st, sk);
+      v.slot_rows = long(st / kDsaRow), k.slot_blocks = long(sk / (64L * kIdxKeyRow));
+    } else {
+      v.slot_rows = long((c_.ctx + kSlack) / 2 + 2 * kDsaPage), k.slot_blocks = v.slot_rows / 64;
+    }
+  }
+  hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
+  d_vrows_ = dmalloc<int>(c_.max_rows);  // (vision: a prompt step's given rows)
+  {
+    std::vector<int> io(c_.max_rows);
+    for (int i = 0; i < c_.max_rows; i++) io[i] = i;
+    d_iota_ = dmalloc<int>(c_.max_rows);
+    CUDA_CHECK(cudaMemcpy(d_iota_, io.data(), io.size() * 4, cudaMemcpyHostToDevice));
+  }
+  hold_pos_.assign(c_.slots, -1);
+  cache_->flush = [this](const std::vector<int>& sl, cudaStream_t) { flush_gdp(sl); };
+  {  // the GDP state / record tables [layer][slot]
+    const int S = c_.slots;
+    std::vector<GdpState> st(size_t(kGdpLayers) * S);
+    std::vector<GdpRec> rc(size_t(kGdpLayers) * S);
+    for (int l = 0; l < kGdpLayers; l++) {
+      const StateView v = cache_->state(k_gdp_, l);
+      const RecView r = cache_->rec(k_gdp_, l);
+      for (int s = 0; s < S; s++) {
+        st[size_t(l) * S + s] = gdp_state_at(v.page(s, 0));
+        rc[size_t(l) * S + s] = gdp_rec_at(r.at(s, 0));
+      }
+    }
+    d_gst_tbl_ = dmalloc<GdpState>(st.size()), d_grec_tbl_ = dmalloc<GdpRec>(rc.size());
+    CUDA_CHECK(cudaMemcpy(d_gst_tbl_, st.data(), st.size() * sizeof(GdpState), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_grec_tbl_, rc.data(), rc.size() * sizeof(GdpRec), cudaMemcpyHostToDevice));
+    d_fst_ = dmalloc<GdpState*>(size_t(kGdpLayers) * S), d_frec_ = dmalloc<GdpRec*>(size_t(kGdpLayers) * S);
+    d_fn_ = dmalloc<int>(S);
+  }
+  alloc_buffers();
+  if (Vision::present(*w_)) {  // (rank 0: the table's own:0) its call buffers in the step's DSA activations, free
+                               // between steps
+    Bufs& b = *b_;
+    Vision::Init vi;
+    vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
+    vi.donors = {{b.PART2, size_t(MR) * 2 * 4096 * 4}, {b.CAND2, size_t(MR) * 2 * kDsaLd * sizeof(DsaCand)},
+                 {b.PART, size_t(MR) * 4096 * 4}, {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)},
+                 {b.IDX, size_t(MR) * kDsaLd * 4}};
+    vis_ = std::make_unique<Vision>(vi);
+  }
+#if M5N_MTP
+  if (mtp_) mtp_->upload(*w_);
+#endif
+  weights_done(w_);  // (the shards' pages dropped: GB10's device memory comes out of the same pool)
+  build_program();
+  prog_.init(pc_.get(), s_, {16, 16, 8, 3, 230});
+  cache_->streams({s_});
+  hist_.assign(c_.slots, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  qlog::ok("model", "rank %d ready · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit rows · "
+           "KV pool %zu chunks · vision %s · MTP %s · MemAvailable %.2f → %.2f GiB", c_.rank, W_.bytes / double(1 << 30),
+           c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(), vis_ ? "here" : "rank 0",
+           has_drafter() ? "on" : "off", mem0, mem_available_gib(false));
+}
+
+Engine::~Engine() {
+  cudaDeviceSynchronize();
+  graphs_.clear();
+  prog_.destroy();
+#if M5N_MTP
+  delete mtp_;
+  mtp_ = nullptr;
+#endif
+  vis_.reset();
+  cache_.reset();
+  pool_.reset();
+  si_.destroy();
+  free_model(W_);
+  gemm_ws_free(gws_);
+  if (msc_) moe_scratch_free(msc_);
+  for (void* p : {(void*)hold_, dsa_ws_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
+                  (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
+    if (p) cudaFree(p);
+  if (b_) {
+    Bufs& b = *b_;
+    for (void* p : {(void*)b.S, (void*)b.E, (void*)b.A, (void*)b.AQ, (void*)b.AQS, (void*)b.C, (void*)b.FQ,
+                    (void*)b.FQS, (void*)b.U, (void*)b.Y, (void*)b.CORE, (void*)b.QKV, (void*)b.QN, (void*)b.IQ,
+                    (void*)b.KW, (void*)b.Q8, (void*)b.WQ, (void*)b.CAND, (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT,
+                    (void*)b.PART, (void*)b.LSE, (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F,
+                    (void*)b.SF, (void*)b.RL, (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP,
+                    (void*)b.RN, (void*)b.RT, (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.FY, (void*)b.GO})
+      if (p) cudaFree(p);
+  }
+  for (auto& [n, t] : taps_) cudaFree(t.d);
+  pc_.reset();
+  comm_.reset();
+  if (s_) cudaStreamDestroy(s_);
+}
+
+void Engine::alloc_buffers() {
+  b_ = std::make_unique<Bufs>();
+  Bufs& b = *b_;
+  const size_t MR = c_.max_rows, LR = c_.logit_rows, H = kHidden, A = H / 32;
+  auto mk = [this](auto*& p, size_t n) {
+    p = dmalloc<std::remove_reference_t<decltype(*p)>>(n);
+    buf_bytes_ += std::max<size_t>(n, 1) * sizeof(*p);
+  };
+  mk(b.S, MR * kStreams * H), mk(b.E, MR * H), mk(b.A, MR * H), mk(b.AQ, MR * H), mk(b.AQS, MR * A);
+  mk(b.C, MR * H), mk(b.FQ, MR * H), mk(b.FQS, MR * A), mk(b.U, MR * H);
+  mk(b.Y, MR * kGdpN), mk(b.CORE, MR * kGdpCore);
+  mk(b.QKV, MR * (4096 + 512)), mk(b.QN, MR * H), mk(b.IQ, MR * 512), mk(b.KW, MR * 132), mk(b.Q8, MR * 512);
+  mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.CAND2, MR * 2 * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR);
+  mk(b.PART, MR * 4096), mk(b.LSE, MR * 16), mk(b.PART2, MR * 2 * 4096), mk(b.LSE2, MR * 2 * 16), mk(b.O, MR * 4096);
+  mk(b.H1, MR * 6144), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK);
+  mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
+  mk(b.Z, MR * kMoeLatent), mk(b.RP, MR * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
+  mk(b.HN, MR * H), mk(b.HR, LR * H), mk(b.LOGH, LR * kVocabHalf), mk(b.LOG, LR * kVocab);
+  HN_ = b.HN, LOG_ = b.LOG;
+  // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
+  const size_t S = c_.slots, D = kDecMaxRows;
+  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, S * sizeof(DsaSeq), S * 4, LR * 4, kGdpLayers * S * sizeof(void*),
+            kGdpLayers * S * sizeof(void*), kMaxLanes * sizeof(DsaSeq), (kMaxLanes + 2) * 2 * 4, MR * 4, MR * 4, MR * 4});
+  d_ss_ = reinterpret_cast<int*>(si_.at(3));
+  d_dseq_ = reinterpret_cast<DsaSeq*>(si_.at(4));
+  d_npend_ = reinterpret_cast<int*>(si_.at(5));
+  d_lr_ = reinterpret_cast<int*>(si_.at(6));
+  d_gst_ = reinterpret_cast<GdpState**>(si_.at(7));
+  d_grec_ = reinterpret_cast<GdpRec**>(si_.at(8));
+  d_ldseq_ = reinterpret_cast<DsaSeq*>(si_.at(9));
+  d_lss_ = reinterpret_cast<int*>(si_.at(10));
+  qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
+             buf_bytes_ / double(1 << 30), MR, LR);
+}
+
+DsaKv Engine::dsa_kv(int l) const { return kv_.at(l); }
+DsaKeys Engine::dsa_keys(int l) const { return keys_.at(l); }
+const bf16* Engine::emb() const { return b_->E; }
+
+bool Engine::has_drafter() const {
+#if M5N_MTP
+  return mtp_ != nullptr;
+#else
+  return false;
+#endif
+}
+
+// ---- the step ---------------------------------------------------------------------------------------------------
+const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                          const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
+                          bool verify) {
+  const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
+  ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1, ci_row_ = 0;
+  const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
+  if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M)
+    qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos.size());
+  if (M > c_.max_rows || (!prefill && M > kDecMaxRows) || (verify && prefill))
+    qlog::fail("step", "%d rows (%s%s)", M, prefill ? "prefill" : "decode", verify ? ", verify" : "");
+  std::vector<char> seen(S, 0);
+  std::vector<long> end(B);
+  int mp = 0;
+  for (int b = 0; b < B; b++) {
+    const int sl = slot[b], n = ss[b + 1] - ss[b];
+    if (sl < 0 || sl >= S || seen[sl] || n < 1 || (verify && n > kMaxSeqRows))
+      qlog::fail("step", "sequence %d: slot %d, %d rows", b, sl, n);
+    seen[sl] = 1;
+    const int p0 = pos[ss[b]];
+    if (p0 != hist_[sl]) qlog::fail("step", "slot %d: first position %d, history %ld", sl, p0, hist_[sl]);
+    for (int j = 1; j < n; j++)
+      if (pos[ss[b] + j] != p0 + j) qlog::fail("step", "slot %d: positions not consecutive", sl);
+    if (p0 + n > c_.ctx) qlog::fail("step", "slot %d: position %d past the context %ld", sl, p0 + n - 1, c_.ctx);
+    end[b] = p0 + n;
+    mp = std::max(mp, p0 + n - 1);
+  }
+  for (int r : vrows_)  // vision: given embeddings in prompt steps, rows of this step
+    if (verify || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, verify %d)", r, M, verify);
+  // pending verify rows of these slots go into the states first (a plain / prefill step advances them itself)
+  if (!verify) {
+    std::vector<int> fl;
+    for (int sl : slot)
+      if (cache_->rec_pending(k_gdp_, sl)) fl.push_back(sl);
+    if (!fl.empty()) flush_gdp(fl);
+  }
+  cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
+  if (ciq.id >= 0) ci_begin(ciq, pos, slot, prefill, verify);  // (after the flush: the save holds the committed state)
+  mtp_before_step(ids, pos, slot, ss, verify);
+  // the step's host arrays
+  M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
+  ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
+  maxpos_ = pos_bucket(mp, c_.ctx + kSlack);
+  rslot_.resize(M), dseq_.resize(B), npend_.assign(B, 0);
+  for (int b = 0; b < B; b++) {
+    for (int m = ss[b]; m < ss[b + 1]; m++) rslot_[m] = slot[b];
+    dseq_[b] = DsaSeq{slot[b], pos[ss[b]], ss[b], ss[b + 1] - ss[b]};
+    if (verify) npend_[b] = cache_->rec_pending(k_gdp_, slot[b]);
+  }
+  lr_.clear();
+  if (all_logits) {
+    if (M > c_.logit_rows) qlog::fail("step", "%d logit rows > %d", M, c_.logit_rows);
+    for (int m = 0; m < M; m++) lr_.push_back(m);
+  } else if (!rows.empty()) {
+    for (int r : rows)
+      if (r < 0 || r >= M) qlog::fail("step", "logit row %d of %d", r, M);
+    lr_ = rows;
+  } else {
+    for (int b = 0; b < B; b++) lr_.push_back(ss[b + 1] - 1);
+  }
+  if (int(lr_.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr_.size(), c_.logit_rows);
+  R_ = int(lr_.size());
+  run_step();
+  ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
+  const bool img = nv_ > 0;
+  nv_ = 0, vemb_ = nullptr, vrows_.clear();
+  if (verify) {  // the replayed records are in the states; the new rows wait for commit()
+    cache_->rec_applied(k_gdp_, slot);
+    vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0);
+    for (int b = 0; b < B; b++) vp0_[b] = pos[ss[b]], vn_[b] = ss[b + 1] - ss[b];
+  } else {
+    for (int b = 0; b < B; b++) hist_[slot[b]] = end[b];
+    mtp_after_step(ids, pos, slot, ss, end, prefill, img);
+  }
+  next_after.clear();
+  return b_->LOG;
+}
+
+void Engine::put_logits(const float* rows, int R) {
+  if (R < 1 || R > c_.logit_rows) qlog::fail("step", "%d logit rows given (≤ %d)", R, c_.logit_rows);
+  if (rows != b_->LOG)
+    CUDA_CHECK(cudaMemcpyAsync(b_->LOG, rows, size_t(R) * kVocab * 4, cudaMemcpyDeviceToDevice, s_));
+  R_ = R;
+}
+
+void Engine::run_step() {
+  const int M = M_, B = B_;
+  // the scheduling: decode path (graph parts, prefetch), prefill lanes, else the eager table
+  enum { kEager, kDec, kLanes } mode = kEager;
+  PMode pm;
+  const bool dec_kind = !prefill_;
+  if (tap_rows_.empty() && !sync_mode()) {
+    // (server.checkpoint_inside: a step with a save inside runs eagerly or in lanes — never the decode path's graph,
+    // whose key does not hold the split)
+    if (!nv_ && ci_id_ < 0 &&
+        decode_path(M, dec_kind, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, kDecMaxRows)) &&
+        M <= kDecMaxRows) {
+      mode = kDec;
+      pm.l2pf = patch::on(patch::l2pf);
+      if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
+    } else if (prefill_ && B == 1 && M >= 1024 && !nv_ && patch::on(patch::pf_lanes)) {
+      const char* e = std::getenv(PLUS_ENV("PF_LANES"));
+      const int want = std::clamp(e && *e ? std::atoi(e) : 4, 2, kMaxLanes);
+      lanes_.plan(M, want, 128);
+      // P261 with an odd M: the last lane's rows are odd — Lanes::odd_last, rank 1's SP part running one scratch row
+      // past the step (row M < max_rows of every activation buffer: computed from whatever is there, never read; the
+      // wres boundaries' own halves already ran that way — Lanes::part) — Qwen3.8 / ERNIE's form, the same calls per
+      // row: the same bits. Before, every odd fill ran without SP (C–D 12-18, the server's cold prompts: a first fill of
+      // 7,467 / 7,469 rows 1,072–1,079 ms against 7,456–7,472 even rows 986–998; 7,167 1,032 against 7,168 948–955)
+      lanes_.odd_last = patch::on(patch::pf_sp) && M % 2 && M < c_.max_rows;
+      if (lanes_.n() >= 2)  // (P261: the SP ops are layer.cc's kSpOps)
+        mode = kLanes, pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
+    }
+  }
+  rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
+  // lane sub-steps (one sequence)
+  ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
+  if (mode == kLanes)
+    for (int k = 0; k < lanes_.n(); k++) {
+      const int o = lanes_.off(k), n = lanes_.rows(k);
+      ldseq_.push_back(DsaSeq{slot_[0], pos_[o], 0, n});
+      lss_.push_back(0), lss_.push_back(n);
+      lane_maxpos_.push_back(pos_bucket(pos_[o + n - 1], c_.ctx + kSlack));
+    }
+  if (ci_id_ >= 0) {  // server.checkpoint_inside: the GDP core call holding the saved row (a lane, else the step)
+    ci_lo_ = 0, ci_hi_ = M;
+    if (mode == kLanes)
+      for (int k = 0; k < lanes_.n(); k++)
+        if (ci_row_ >= lanes_.off(k) && ci_row_ < lanes_.off(k) + lanes_.rows(k))
+          ci_lo_ = lanes_.off(k), ci_hi_ = lanes_.off(k) + lanes_.rows(k);
+    lss_.resize(2 * kMaxLanes, 0);
+    lss_.insert(lss_.end(), {0, ci_row_ - ci_lo_, 0, ci_hi_ - ci_row_});  // (the two pieces' seq_start)
+  }
+  // inputs: the decode-size row arrays for M ≤ 128, else the prefill-size ones
+  const bool small = M <= kDecMaxRows;
+  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 11));
+  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 12));
+  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 13));
+  const int S = c_.slots;
+  std::vector<GdpState*> gst(size_t(kGdpLayers) * S, nullptr);
+  std::vector<GdpRec*> grc(size_t(kGdpLayers) * S, nullptr);
+  for (int l = 0; l < kGdpLayers; l++)
+    for (int b = 0; b < B; b++) {
+      gst[size_t(l) * S + b] = d_gst_tbl_ + size_t(l) * S + slot_[b];
+      grc[size_t(l) * S + b] = d_grec_tbl_ + size_t(l) * S + slot_[b];
+    }
+  std::vector<StepInputs::Up> up = {
+      {d_ids_, ids_.data(), size_t(M) * 4},
+      {d_pos_, pos_.data(), size_t(M) * 4},
+      {d_rslot_, rslot_.data(), size_t(M) * 4},
+      {d_ss_, ss_.data(), size_t(B + 1) * 4},
+      {d_dseq_, dseq_.data(), size_t(B) * sizeof(DsaSeq)},
+      {d_npend_, npend_.data(), size_t(B) * 4},
+      {d_lr_, lr_.data(), size_t(R_) * 4},
+      {d_gst_, gst.data(), gst.size() * sizeof(void*)},
+      {d_grec_, grc.data(), grc.size() * sizeof(void*)},
+      {d_ldseq_, ldseq_.data(), ldseq_.size() * sizeof(DsaSeq)},
+      {d_lss_, lss_.data(), lss_.size() * 4},
+  };
+  const bool graph = mode == kDec && patch::on(patch::step_graph);
+  if (graph) si_.send_pinned(up.data(), int(up.size()), size_t(si_.at(11) - si_.base()), s_);
+  else si_.send(up.data(), int(up.size()), s_);
+  for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
+  chk_begin(s_);
+  // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial)
+  prog_.set_row(b_->bSF, long(patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
+  const auto& P = prog_.plan(M, pm);
+  if (graph) {
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_)},
+              patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
+  } else {
+    prog_.exec(P);
+  }
+  const auto c = prog_.count(P);
+  char b[256];
+  std::snprintf(b, sizeof b, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,
+                mode == kDec ? (graph ? "decode path, graph" : "decode path") : mode == kLanes ? "lanes" : "eager",
+                c.parts, c.runs, c.colls, c.async);
+  info_ = b;
+  if (std::getenv(PLUS_ENV("PLAN_DESC"))) desc_ = prog_.describe(P);
+}
+
+void Engine::flush_gdp(const std::vector<int>& slots) {
+  const int B = int(slots.size()), S = c_.slots;
+  if (!B) return;
+  std::vector<GdpState*> st(size_t(kGdpLayers) * B);
+  std::vector<GdpRec*> rc(size_t(kGdpLayers) * B);
+  std::vector<int> n(B);
+  for (int b = 0; b < B; b++) {
+    n[b] = cache_->rec_pending(k_gdp_, slots[b]);
+    for (int l = 0; l < kGdpLayers; l++) {
+      st[size_t(l) * B + b] = d_gst_tbl_ + size_t(l) * S + slots[b];
+      rc[size_t(l) * B + b] = d_grec_tbl_ + size_t(l) * S + slots[b];
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(d_fst_, st.data(), st.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d_frec_, rc.data(), rc.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d_fn_, n.data(), B * 4, cudaMemcpyHostToDevice, s_));
+  gdp_commit(d_fst_, d_frec_, d_fn_, kGdpLayers, B, s_);
+  CUDA_CHECK(cudaStreamSynchronize(s_));  // (the host vectors)
+  cache_->rec_applied(k_gdp_, slots);
+}
+
+void Engine::commit(const std::vector<int>& slots, const std::vector<int>& keep) {
+  if (slots.size() != keep.size()) qlog::fail("commit", "%zu slots, %zu counts", slots.size(), keep.size());
+  for (size_t i = 0; i < slots.size(); i++) {
+    const auto it = std::find(vslots_.begin(), vslots_.end(), slots[i]);
+    if (it == vslots_.end()) qlog::fail("commit", "slot %d was not in the last verify", slots[i]);
+    const size_t b = size_t(it - vslots_.begin());
+    if (keep[i] < 0 || keep[i] > vn_[b]) qlog::fail("commit", "slot %d keeps %d of %d rows", slots[i], keep[i], vn_[b]);
+    hist_[slots[i]] = vp0_[b] + keep[i];
+  }
+  cache_->commit(slots, keep, s_);
+}
+
+void Engine::reset(int slot) {
+  if (slot < 0 || slot >= c_.slots) qlog::fail("reset", "slot %d", slot);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  cache_->reset(slot, s_);
+  hist_[slot] = 0, hold_pos_[slot] = -1;
+  drop_mrows(slot);
+#if M5N_MTP
+  if (mtp_) mtp_->reset(slot);
+#endif
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+}
+
+void Engine::set_history(int slot, long n) {
+  if (slot < 0 || slot >= c_.slots || n < 0 || n > c_.ctx) qlog::fail("history", "slot %d at %ld", slot, n);
+  if (cache_->rec_pending(k_gdp_, slot)) flush_gdp({slot});
+  hist_[slot] = n, hold_pos_[slot] = -1;
+  drop_mrows(slot);
+}
+
+void Engine::drop_mrows(int slot) {
+  for (MtpRowsT& m : mrows_)
+    if (m.slot == slot) m.n = 0, m.next.clear();
+}
+
+// ---- the drafter's rows (GLM-5.3-Flash's frame) ------------------------------------------------------------------
+// before a step: the kept rows of the last verify that no draft() took go into the drafter before this step
+// overwrites their hidden rows; a slot's held row gets its next token (this step's first)
+void Engine::mtp_before_step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                             const std::vector<int>& ss, bool verify) {
+#if M5N_MTP
+  if (!mtp_) return;
+  const int B = int(slot.size());
+  if (mrows_open_) {
+    std::vector<MtpRows> rws;
+    for (MtpRows& m : mrows_) {
+      if (m.n < 1 || hold_pos_[m.slot] >= 0) continue;
+      MtpRows r = m;
+      m.pos0 += m.n, m.n = 0, m.next.clear();
+      int nx = -1;
+      for (int b = 0; b < B; b++)
+        if (slot[b] == m.slot && pos[ss[b]] == r.pos0 + r.n) nx = ids[ss[b]];
+      r.next.push_back(nx);
+      if (nx < 0) {
+        hold_pos_[m.slot] = r.pos0 + r.n - 1;
+        CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(m.slot) * kHidden, HN_ + size_t(r.row + r.n - 1) * kHidden,
+                                   kHidden * 2, cudaMemcpyDeviceToDevice, s_));
+      }
+      rws.push_back(std::move(r));
+    }
+    mrows_open_ = false;
+    if (!rws.empty()) mtp_->feed(HN_, kHidden, rws, false);
+  }
+  std::vector<MtpRows> rws;
+  for (int b = 0; b < B; b++) {
+    const int sl = slot[b];
+    if (hold_pos_[sl] < 0 || hold_pos_[sl] != pos[ss[b]] - 1) continue;
+    MtpRows r;
+    r.slot = sl, r.pos0 = int(hold_pos_[sl]), r.n = 1, r.row = sl, r.next = {ids[ss[b]]};
+    if (vemb_ && ids[ss[b]] == kImgTok)  // (an image token's next-row embedding: its staging row, rank 0)
+      for (size_t i = 0; i < vrows_.size(); i++)
+        if (vrows_[i] == ss[b]) r.e = {vemb_ + i * kHidden};
+    rws.push_back(r);
+    hold_pos_[sl] = -1;
+  }
+  if (!rws.empty()) mtp_->feed(hold_, kHidden, rws, false);
+  if (verify)
+    for (int sl : slot) hold_pos_[sl] = -1;
+#else
+  (void)ids, (void)pos, (void)slot, (void)ss, (void)verify;
+#endif
+}
+// after a plain / prefill step: the drafter's caches for these rows; a last row with no next token yet is held
+void Engine::mtp_after_step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                            const std::vector<int>& ss, const std::vector<long>& end, bool prefill, bool img) {
+#if M5N_MTP
+  if (!mtp_) return;
+  const int B = int(slot.size());
+  std::vector<MtpRows> rws(B);
+  for (int b = 0; b < B; b++) {
+    MtpRows& r = rws[b];
+    r.slot = slot[b], r.pos0 = pos[ss[b]], r.n = ss[b + 1] - ss[b], r.row = ss[b];
+    r.next.assign(ids.begin() + ss[b] + 1, ids.begin() + ss[b + 1]);
+    const int nx = b < int(next_after.size()) ? next_after[b] : -1;
+    r.next.push_back(nx);
+    if (img && c_.rank == 0)  // an image token's next-row embedding: the step's own row (the tower's, all-reduced)
+      for (int j = 0; j + 1 < r.n; j++)
+        if (r.next[j] == kImgTok) {
+          r.e.resize(r.n, nullptr);
+          r.e[j] = b_->E + size_t(ss[b] + j + 1) * kHidden;
+        }
+    hold_pos_[slot[b]] = nx < 0 ? end[b] - 1 : -1;
+    if (nx < 0)
+      CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(slot[b]) * kHidden, HN_ + size_t(ss[b + 1] - 1) * kHidden, kHidden * 2,
+                                 cudaMemcpyDeviceToDevice, s_));
+  }
+  mtp_->feed(HN_, kHidden, rws, prefill);
+#else
+  (void)ids, (void)pos, (void)slot, (void)ss, (void)end, (void)prefill, (void)img;
+#endif
+}
+
+SpecTarget Engine::target() {
+  SpecTarget t;
+  t.reserve = [this](const std::vector<int>& sl, const std::vector<long>& end) { cache_->reserve(sl, end, s_); };
+  t.verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                    const std::vector<int>& ss, bool) { return step(ids, pos, sl, ss, true, {}, false, true); };
+  t.commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>& p0, const std::vector<int>& n,
+                    const std::vector<int>& keep) {
+    (void)n;
+    std::vector<int> sl(q.size());
+    mrows_.assign(q.size(), MtpRowsT{});
+    for (size_t b = 0; b < q.size(); b++) {
+      sl[b] = q[b]->slot;
+      MtpRowsT& r = mrows_[b];  // the kept rows: row = the sequence's first verify row (ss_ of the verify step)
+      r.slot = sl[b], r.pos0 = p0[b], r.n = keep[b], r.row = ss_.at(b);
+      for (int j = 1; j < keep[b]; j++) r.next.push_back(ids_.at(ss_[b] + j));
+    }
+    mrows_open_ = true;  // (until draft() takes them, or the next step feeds them)
+    commit(sl, keep);
+  };
+#if M5N_MTP
+  if (mtp_)  // the round's verify lengths: the drafter's rule (model/mtp_len.h)
+    t.lengths = [this](const std::vector<SpecSeq*>& q) { return mtp_->lengths(q); };
+#endif
+  t.draft = [this](const std::vector<SpecSeq*>& q) {
+#if M5N_MTP
+    if (mtp_ && spec) {
+      for (const MtpRowsT& m : mrows_)
+        if (m.n == 0) hold_pos_[m.slot] = -1;  // (the drafter's held row is the source)
+      mtp_->draft(q, HN_, kHidden, mrows_, *spec);
+      mrows_open_ = false;
+      return;
+    }
+#endif
+    mrows_open_ = false;
+    if (draft) draft(q);
+  };
+  return t;
+}
+
+void Engine::draft_held(const std::vector<SpecSeq*>& q) {
+  mrows_.assign(q.size(), MtpRowsT{});
+  mrows_open_ = false;
+  for (size_t b = 0; b < q.size(); b++) mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
+  for (size_t b = 0; b < q.size(); b++) hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
+#if M5N_MTP
+  if (mtp_ && spec) {
+    mtp_->draft(q, HN_, kHidden, mrows_, *spec);
+    return;
+  }
+#endif
+  if (draft) draft(q);
+}
+
+bool Engine::ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+
+// server.checkpoint_inside: this step's save (model.h ckpt_inside). Refused — buffer q.id emptied — unless the step is
+// a prompt piece of q.slot's sequence alone with P146 and d (q.at rounded down to kCiAlign) lies in its rows'
+// positions [max(1, p0), end) (d = p0: the state as the step finds it, ckpt_save alone). Qwen3.8's form.
+void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prefill,
+                      bool verify) {
+  const long d = q.at - q.at % kCiAlign;
+  const bool one = slot.size() == 1 && slot[0] == q.slot;
+  const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
+  if (!(one && prefill && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
+      !cache_->ckpt_save(q.slot, q.id, d, s_)) {
+    cache_->ckpt_drop(q.id);
+    return;
+  }
+  ci_done_ = d;
+  if (d > p0) ci_id_ = q.id, ci_slot_ = q.slot, ci_row_ = int(d - p0);
+}
+
+bool Engine::ci_at(const PCtx& c) const {
+  if (ci_id_ < 0 || ci_row_ < c.r0 || ci_row_ >= c.r0 + c.n) return false;
+  if (c.r0 != ci_lo_ || c.r0 + c.n != ci_hi_)
+    qlog::fail("ckpt", "inside: a GDP call of rows [%d, %d), the save planned in [%d, %d)", c.r0, c.r0 + c.n, ci_lo_,
+               ci_hi_);
+  return true;
+}
+
+void Engine::ci_copy(int gl, cudaStream_t s) {
+  uint8_t* dst = cache_->ckpt_state(ci_id_, k_gdp_, gl);
+  if (!dst) qlog::fail("ckpt", "inside: buffer %d holds no GDP state of layer %d", ci_id_, gl);
+  CUDA_CHECK(cudaMemcpyAsync(dst, cache_->state(k_gdp_, gl).page(ci_slot_, 0), gdp_state_bytes(),
+                             cudaMemcpyDeviceToDevice, s));
+}
+long Engine::ckpt_restore(int slot, int id) {
+  const long q = cache_->ckpt_restore(slot, id, hist_.at(slot), s_);
+  if (q < 0) return q;
+  hist_[slot] = q, hold_pos_[slot] = -1;
+  drop_mrows(slot);
+#if M5N_MTP
+  if (mtp_) mtp_->rewind(slot, q);
+#endif
+  return q;
+}
+long Engine::ckpt_share(int dst, int id) {
+  const int src = cache_->ckpt_slot(id);
+  if (src < 0 || src >= c_.slots || src == dst) qlog::fail("ckpt", "share to slot %d from buffer %d (slot %d)", dst, id, src);
+  if (hist_.at(dst)) qlog::fail("ckpt", "share: slot %d holds %ld positions (reset it first)", dst, hist_[dst]);
+  const long q = cache_->ckpt_share(dst, id, hist_.at(src), s_);
+  if (q < 0) return q;
+  hist_[dst] = q, hold_pos_[dst] = -1;
+  drop_mrows(dst);
+#if M5N_MTP
+  if (mtp_) mtp_->reset(dst, q);
+#endif
+  return q;
+}
+
+// ---- memory (plan.md §7; DeepSeek-V4.1 1.0.2's form) ------------------------------------------------------------------
+std::vector<double> Engine::mem_free() {
+  auto f = PLUS_NS::mem_free(*comm_, s_);
+  if (c_.mem_hard_gib > 0) {  // below the hard floor on any rank: no new step graphs (every rank: the same values)
+    const bool hold = *std::min_element(f.begin(), f.end()) < c_.mem_hard_gib;
+    if (hold != graphs_.holding())
+      qlog::warn("graphs", "rank%d · %s (server.memory_hard_floor_gib %.1f)", c_.rank,
+                 hold ? "below the hard floor: no new step graphs, new shapes run eagerly" : "above the hard floor: "
+                 "step graphs captured again", c_.mem_hard_gib);
+    graphs_.hold(hold);
+  }
+  if (graphs_.made() >= graphs_said_ + 16) {  // every 16 captures: the cache's count against its cap
+    graphs_said_ = graphs_.made();
+    qlog::info("graphs", "rank%d · %zu step graphs kept (cap %d) · %ld captured · %ld let go", c_.rank, graphs_.held(),
+               patch::on(patch::graph_cache) ? c_.graph_cap : 32, graphs_.made(), graphs_.made() - long(graphs_.held()));
+  }
+  return f;
+}
+
+double Engine::mem_reclaim(const std::function<void()>& also) {
+  // the step and draft graphs outside the warm-up set let go (captured again at their next use: the same kernels, the
+  // same bits; the warm-up's replay on — without a warm_end every one), the binding's also, then the free pages of the
+  // process's heap (glibc keeps what a large request's tokenizing / rendering / call arguments freed: malloc_trim)
+  return PLUS_NS::mem_reclaim([this] {
+    if (warm_pinned_) graphs_.drop_unpinned();
+    else graphs_.clear();
+#if M5N_MTP
+    if (mtp_) mtp_->drop_graphs(warm_pinned_);
+#endif
+  }, [&] {
+    if (also) also();
+    malloc_trim(0);
+  });
+}
+
+void Engine::warm() {
+  const auto t0 = std::chrono::steady_clock::now();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double m0 = mem_available_gib();
+  int steps = 0;
+  double took[2] = {0, 0};  // MemAvailable the eager runs / the graph captures took
+  const int vr = has_drafter() ? c_.ndraft + 1 : 0;
+  for (int B = 1; B <= c_.slots; B++)
+    for (int n = 0; n <= vr; n++) {  // n 0: a plain decode step (one row a sequence), else a verify of n rows
+      const int rows = n ? n : 1;
+      if (B * rows > c_.logit_rows || B * rows > kDecMaxRows) continue;
+      for (int rep = 0; rep < 2; rep++) {  // (eager, then the graph captured and launched)
+        std::vector<int> ids, pos, slot, ss{0};
+        for (int b = 0; b < B; b++) {
+          for (int j = 0; j < rows; j++) ids.push_back(1000 + 7 * b + j), pos.push_back(j);
+          slot.push_back(b), ss.push_back(ss.back() + rows);
+        }
+        const double a = mem_available_gib();
+        step(ids, pos, slot, ss, n != 0, {}, false, n != 0);
+        for (int b = 0; b < B; b++) reset(b);
+        took[rep] += a - mem_available_gib();
+        steps++;
+      }
+    }
+  CUDA_CHECK(cudaDeviceSynchronize());
+  warm_graphs_ = graphs_.held(), warm_graph_gib_ = std::max(0.0, took[1]), graphs_said_ = graphs_.made();
+  qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB (eager runs "
+           "%.2f · %zu graphs, %zu nodes %.2f)", c_.rank, steps,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m0, mem_available_gib(), took[0],
+           graphs_.held(), graphs_.nodes(), took[1]);
+}
+
+void Engine::warm_end(double rounds_gib, long draft_made) {
+  const size_t n0 = warm_graphs_;
+  graphs_.pin();
+  warm_graphs_ = graphs_.held();  // (the serving rounds' steps may have captured shapes the warm-up loop had not)
+  if (n0 > 0) warm_graph_gib_ *= double(warm_graphs_) / double(n0);  // (the same size a graph)
+#if M5N_MTP
+  if (mtp_) {
+    mtp_->pin_graphs();
+    warm_draft_graphs_ = mtp_->graphs_held();
+    draft_graph_gib_ = draft_made > 0 ? std::max(0.0, rounds_gib) / double(draft_made) : 0.0;
+  }
+#endif
+  // the sizes as the rank that read the most (the same graphs on every rank; a rank's MemAvailable may drift up while
+  // it warms — C–D 12-18: rank 1 read 0.03 GiB for the 80 graphs rank 0 read 0.39 for — and undercount them)
+  const auto g = all_ranks(*comm_, float(warm_graph_gib_), s_);
+  const auto d = all_ranks(*comm_, float(draft_graph_gib_), s_);
+  warm_graph_gib_ = *std::max_element(g.begin(), g.end()), draft_graph_gib_ = *std::max_element(d.begin(), d.end());
+  warm_pinned_ = true;
+  graphs_said_ = graphs_.made();
+}
+
+double Engine::draft_budget_gib() const {  // the draft graphs up to their cap at the serving rounds' size bound
+#if M5N_MTP
+  if (mtp_ && patch::on(patch::step_graph))
+    return double(std::max<long>(0, long(mtp_->graph_cap()) - long(warm_draft_graphs_))) * draft_graph_gib_;
+#endif
+  return 0.0;
+}
+
+double Engine::graph_budget_gib() const {  // (core/post_load.h; no graphs or no warm-up: 0)
+  return PLUS_NS::graph_budget_gib(patch::on(patch::step_graph), patch::on(patch::graph_cache) ? c_.graph_cap : 32,
+                                   long(warm_graphs_), warm_graph_gib_);
+}
+
+size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
+  const size_t n = PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
+  // the post-load check (the server's hard floor): what this rank still takes after start — its step graphs up to the
+  // cap at the warm-up's measured size each, rank 0's HTTP process, a dip (cfg.extra)
+  std::vector<std::pair<std::string, double>> takes{
+      {"step graphs " + std::to_string(warm_graphs_) + " → " +
+           std::to_string(patch::on(patch::graph_cache) ? c_.graph_cap : 32), graph_budget_gib()}};
+#if M5N_MTP
+  if (mtp_ && warm_pinned_)  // (the draft graphs past the warm-up's, up to their cap)
+    takes.push_back({"draft graphs " + std::to_string(warm_draft_graphs_) + " → " + std::to_string(mtp_->graph_cap()),
+                     draft_budget_gib()});
+#endif
+  takes.push_back({"rank 0 server", c_.rank == 0 ? c_.mem_rank0_gib : 0.0});
+  takes.push_back({"dip", c_.mem_dip_gib});
+  post_load_check(*comm_, c_.mem_hard_gib, takes, s_);
+  return n;
+}
+
+// ---- vision -----------------------------------------------------------------------------------------------------------
+void Engine::set_input_embeds(const std::vector<int>& rows, const bf16* emb) {
+  if (rows.size() > size_t(c_.max_rows)) qlog::fail("step", "%zu given embedding rows > %d", rows.size(), c_.max_rows);
+  vrows_ = rows, nv_ = int(rows.size()), vemb_ = emb;
+  if (nv_) CUDA_CHECK(cudaMemcpyAsync(d_vrows_, vrows_.data(), size_t(nv_) * 4, cudaMemcpyHostToDevice, s_));
+}
+
+// ---- taps (tests) -------------------------------------------------------------------------------------------------------
+void Engine::set_taps(const std::vector<int>& rows) {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  for (int r : rows)
+    if (r < 0 || r >= c_.max_rows) qlog::fail("taps", "row %d", r);
+  tap_rows_ = rows;
+  if (rows.empty()) return;
+  Bufs& b = *b_;
+  if (!b.FY) b.FY = dmalloc<bf16>(size_t(c_.max_rows) * kHidden), b.GO = dmalloc<bf16>(size_t(c_.max_rows) * kGdpCore);
+  if (int(rows.size()) > tap_cap_) {
+    if (d_tap_rows_) CUDA_CHECK(cudaFree(d_tap_rows_));
+    tap_cap_ = std::max<int>(int(rows.size()), 256);
+    d_tap_rows_ = dmalloc<int>(tap_cap_);
+  }
+  CUDA_CHECK(cudaMemcpy(d_tap_rows_, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+}
+
+void Engine::tap(const char* name, int block, const void* src, size_t row, std::vector<long> shape, int dtype,
+                 cudaStream_t s, size_t ld) {
+  const std::string k = block >= 0 ? "b" + std::to_string(block) + "." + name : std::string(name);
+  const size_t n = tap_rows_.size();
+  Tap& t = taps_[k];
+  if (t.row != row || t.cap < n) {
+    if (t.d) CUDA_CHECK(cudaFree(t.d));
+    t.cap = std::max<size_t>(n, 64), t.row = row;
+    // (gdp.o / gdp.y: room for both ranks' heads after taps()' gather)
+    CUDA_CHECK(cudaMalloc(&t.d, t.cap * row * 2));
+  }
+  t.shape = shape, t.dtype = dtype, t.fresh = true;
+  gather_rows(src, long(ld ? ld : row), d_tap_rows_, int(n), t.d, long(row), int(row), s);
+}
+
+std::vector<Engine::TapOut> Engine::taps() {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  const long n = long(tap_rows_.size());
+  std::vector<TapOut> v;
+  for (auto& [name, t] : taps_) {  // (a std::map: the same order on both ranks — the gathers pair up)
+    if (!t.fresh) continue;
+    std::vector<long> sh{n};
+    sh.insert(sh.end(), t.shape.begin(), t.shape.end());
+    const bool heads = name.size() > 6 && (name.compare(name.size() - 6, 6, ".gdp.o") == 0 ||
+                                           name.compare(name.size() - 6, 6, ".gdp.y") == 0);
+    if (heads) {  // this rank's 12 heads → both ranks' 24 (rank 0 heads 0–11): [n][768] each → [n][1536]
+      const size_t piece = size_t(n) * t.row;
+      if (tap_gather_cap_ < 2 * piece) {
+        if (tap_gather_) CUDA_CHECK(cudaFree(tap_gather_));
+        tap_gather_cap_ = 2 * piece;
+        CUDA_CHECK(cudaMalloc(&tap_gather_, tap_gather_cap_));
+      }
+      comm_->all_gather_bf16(static_cast<const bf16*>(t.d), static_cast<bf16*>(tap_gather_), piece / 2, s_);
+      for (int r = 0; r < 2; r++)
+        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<uint8_t*>(t.d) + r * t.row, 2 * t.row,
+                                     static_cast<uint8_t*>(tap_gather_) + r * piece, t.row, t.row, size_t(n),
+                                     cudaMemcpyDeviceToDevice, s_));
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+      if (name.compare(name.size() - 6, 6, ".gdp.o") == 0) sh = {n, 2 * kGdpH, kGdpDV};
+      else sh = {n, 2 * kGdpCore};
+    }
+    v.push_back(TapOut{name, t.d, sh, t.dtype});
+  }
+  return v;
+}
+
+}  // namespace PLUS_NS

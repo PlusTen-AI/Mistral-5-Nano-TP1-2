@@ -1,0 +1,50 @@
+# serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and M5N_<SECTION>_<KEY> or
+# --set wins over all).
+
+[cluster]
+# Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
+worker = "user@192.0.2.12"
+# The worker's address on the direct CX7 cable. The interface, this node's address, the RDMA device, the GID index
+# and the second rail are read from the route to this address at every start.
+worker_addr = ["10.0.0.2"]
+# Where the checkpoint's weight files are: "both" (the default) = a copy on each node, at the same path; "head" = on the
+# head only — the worker reads its half from it over the cable while loading and keeps only the small files
+# (params.json, tekken.json, the index) at the same path.
+# weights_on = "head"
+# TCP ports on the CX7 addresses, if these are taken (the RDMA all-reduce also uses nccl_port + 1; weights_port only
+# while weights_on is "head" / "worker").
+# nccl_port = 29611
+# link_port = 29650
+# weights_port = 29651
+
+[paths]
+# Required. The checkpoint's folder (mistralai/NemoChonk-Nano-95B-A7B-Preview, Mistral's layout), the same path on
+# both nodes (./start.sh download fills it).
+weights = "/home/user/models/NemoChonk-Nano-95B-A7B-Preview"
+
+# ---- Often changed: uncomment what you need (the values shown are the defaults) ----
+
+# [server]
+# port = 8888                       # HTTP port
+# api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
+# served_name = "mistralai/NemoChonk-Nano-95B-A7B-Preview"   # the model name in the API
+# slots = 16                        # requests served at the same time
+# context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
+# max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
+# kv_pool_gib = 56                  # the shared KV pool, GiB a node (≈ 20M tokens; 0 = all the room)
+# memory_free_gib = 12              # memory left free on each machine after the KV pool
+# memory_floor_gib = 3              # below this on a node new requests wait, then get HTTP 503
+# memory_hard_floor_gib = 2.0       # below this 503 at once and no new step graphs; also the start check after the pool
+
+# [decode]
+# draft = true                      # speculative decoding with the MTP layer (false = plain decoding, no drafter loaded)
+# copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
+# prediction = true                 # a request's OpenAI `prediction` text as a source of copy drafts
+
+# [thinking]
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
+# budget_high = 0
+# budget_max = 0
+# loop_guard = true                 # close a looping thinking once per reply
