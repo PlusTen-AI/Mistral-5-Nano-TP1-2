@@ -1,0 +1,4 @@
+{
+ "note": "prose (RigMark prose task as Qwen 12-13 qmd), thinking on, serving sampling",
+ "request": "Write a thoughtful internal engineering memo of roughly 700 words. A small team must decide whether to buy more local AI hardware or improve utilisation of what it owns. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists."
+}

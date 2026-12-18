@@ -1,0 +1,26 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+# A new model: fill these in, write patches.def's entries as <env>_PATCH(…), docker/Dockerfile's names by hand (its
+# sha256 is the deployed image tag).
+short = "m5n"                       # lowercase letters / digits: C++ namespace, metric prefix <short>_, extension names
+env = "M5N"                         # upper case letters / digits: environment <env>_<SECTION>_<KEY>, <env>_PATCHES, …
+project = "mistral-5-nano"          # docker label project=…, the nodes' work folder
+served = "mistralai/NemoChonk-Nano-95B-A7B-Preview"          # the official Hugging Face name served in the API
+ckpt = "NemoChonk-Nano-95B-A7B-Preview"                    # the checkpoint folder (/models/<ckpt> in the containers)
+image = "m5n-plus"                  # image name: <image>:dev (development), <image>:<Dockerfile sha256[:8]> (deployed)
+container = "m5n-tp2-plus"          # the server's container (the development server: <container>-dev)
+# stem = "xx"                       # optional (default short): owned_by <stem>-engine, .<stem>-download, <stem>-… tool names
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine
+common = ""
+# the plus tree only (tools/release.sh): the public GitHub repo (owner/name) and the ops folder's name (pulled where it
+# exists on the ops nodes); the deploy key is this site's (tools/release.local.sh)
+repo = "PlusTen-AI/Mistral-5-Nano-TP2"
+folder = "Mistral-5-Nano-Plus"
+# model files that replace a common file of the same path (each one a reason; empty when the model uses common/ as is)
+overrides = [
+]
+# optional: common sources this engine has but does not compile (engine/tests/ext.py), e.g. a frame part the
+# model's own step assembly replaces — build_skip = [ "engine/src/core/<file>.cc", … ]

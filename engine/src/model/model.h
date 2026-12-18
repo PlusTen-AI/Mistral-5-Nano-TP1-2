@@ -1,0 +1,347 @@
+// model.h — Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on this rank (TP2, one GB10 each), the target model on the
+// frame (core/program + core/cache). Math: docs/model.md (Mistral's vLLM fork @16916ca8, the checkpoint's formats with
+// native MMA). Load: tools/tensor_table.py + model/load.h. This file: the engine's API; layer.h: the step's buffers;
+// layer.cc: the op table; model.cc: the step, caches, speculative target, memory.
+//
+// The forward (per step, rows m < M of B sequences; 40 blocks of a mixer — GDP (32) or DSA (8) — and at most one FFN —
+// dense (4) or MoE (28), docs/model.md "Shapes"; the residual is three bf16 streams S):
+//   pre    embed (vocab half + bf16 all-reduce: exact; image rows: the tower's rows on rank 0, zeros on rank 1) → S =
+//          [e, e, e] and block 0's reads (kernels/wres wres_step: init + reads in one kernel)
+//   GDP    [q k v z d β] = one bf16 GEMM (this rank's 12 heads) → kernels/gdp (conv, l2, gate, 3 Householder updates;
+//          verify: recorded rows, commit later) → wo (bf16, input half) → all-reduce
+//   DSA    q ‖ k ‖ v MXFP8 W8A8 (every head, replicated; the activation from the read's MXFP8 bytes) → the token's FP8 KV
+//          row on its owner rank (256-token pages alternate) · indexer: LayerNorm₃₀₇₂ → wq_b MXFP8, [wk ‖ weights_proj]
+//          bf16 → FP8 key on the owner rank, q8 + head weights → this rank's top-2048 of its own tokens → the lists
+//          all-gathered → exact merge (identical on both ranks) → sparse MQA (16 heads) over the selected tokens this
+//          rank owns → fp32 partials + lse all-gathered → the exact merge → wo MXFP8 (replicated: no all-reduce)
+//   write  the mixer's output into S + the FFN's read (its MXFP8 activation) or the next block's reads (one wres_step)
+//   dense  w1 MXFP8 (the rank's 6144 rows, clamped ReLU² epilogue) → w2 MXFP8 (its 6144 columns) → all-reduce
+//   MoE    routing on the shortcut c (read from S before the mixer: the previous boundary's second read): router fp32
+//          GEMM → σ + bias top-10 → down 768 → W4A8 experts (the rank's hidden half: a partial) → all-reduce 768 →
+//          RMSNorm₇₆₈ → up 3072 (kernels/moe) · shared expert as dense (2048 a rank) → all-reduce · the write adds
+//          routed + shared in fp32 (one rounding). P4670: the latent partial written beside the shared partial and the
+//          two all-reduced in one call (the norm + up after it) — the same sums
+//   head   the readout read + final norm (h, the drafter's hidden) → lm_head (bf16, vocab half, fp32 logits) of the
+//          logit rows → all-gather → [R][262,144] fp32 on both ranks
+// All-reduces bf16 (two ranks: order-free). Every kernel deterministic and batch-invariant; a step's kind (decode /
+// verify vs prompt chunk) is the caller's flag, never inferred from M.
+#pragma once
+#include <array>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/cache.h"
+#include "core/comm.h"
+#include "core/common.h"
+#include "core/kv_pool.h"
+#include "core/lanes.h"
+#include "core/program.h"
+#include "core/spec.h"
+#include "core/step.h"
+#include "core/weights.h"
+#include "kernels/dsa/dsa.h"
+#include "kernels/gdp/gdp.h"
+#include "kernels/gemm/gemm.h"
+#include "kernels/linear/linear.h"
+#include "kernels/moe/moe.h"
+#include "model/load.h"
+#include "model/vision.h"
+
+#include "model/mtp.h"
+// the drafter is in the build (model/mtp.{h,cc}); a plain switch, not __has_include — a build cache would keep objects
+// compiled before the header existed (no dependency on a file that was missing)
+#define M5N_MTP 1
+
+namespace PLUS_NS {
+
+// rows of one sequence in a verify step: the GDP records (the last token + 3 MTP drafts, or a copy round's 15 tokens)
+constexpr int kMaxSeqRows = kGdpRecRows;
+static_assert(kMaxSeqRows == 16, "server/model.py VERIFY_ROWS names this value");
+constexpr int kMtpDrafts = 3;     // the official num_speculative_tokens (server/model.py DRAFTS)
+constexpr int kDecMaxRows = 128;  // a decode-kind step's rows (kernels' dec limit)
+constexpr int kMaxLanes = 16;
+constexpr int kCiAlign = 64;  // server.checkpoint_inside: the saved point's multiple (an indexer-key row's tokens)
+
+// one sequence's new rows for the drafter: positions pos0 … pos0 + n − 1, their hidden at rows row … (model/mtp.h's
+// MtpRows when the drafter is in the build — GLM-5.3-Flash's form)
+#if M5N_MTP
+using MtpRowsT = MtpRows;
+#else
+struct MtpRowsT {
+  int slot = 0, pos0 = 0, n = 0, row = 0;
+  std::vector<int> next;
+};
+#endif
+
+struct EngineCfg {
+  std::string model_dir, table;
+  int rank = 0;
+  std::string head_ip;
+  int port = 29611;
+  int slots = 4;          // sequences with resident caches
+  long ctx = 32768;       // positions a slot holds at most
+  int max_rows = 8192;    // rows a step (the prefill chunk)
+  int logit_rows = 64;    // rows a step may return logits for (decode / verify)
+  bool mtp = false;       // make the drafter (its caches are declared with the target's)
+  int ndraft = kMtpDrafts;
+  // step graphs kept with P531 graph_cache (least recently used out; serve.model.toml [model] graph_cap): the bound on
+  // graph memory after start (a key per rows, sequences, logit rows, kind and 16K position bucket: model.cc pos_bucket)
+  int graph_cap = 128;
+  // the indexer's select workspace (MiB; a prefill chunk's score passes take what it allows, at least one row)
+  size_t idx_ws_mib = 512;
+  // the server's memory floors (cfg.extra, server/main.py): the hard floor (server.memory_hard_floor_gib; 0 = none) —
+  // below it on any rank no new step graphs (mem_free: GraphCache::hold), and kv_pool_init's post-load check against it
+  // with the rank 0 HTTP process's growth and a dip
+  double mem_hard_gib = 0, mem_rank0_gib = 0, mem_dip_gib = 0;
+};
+
+class Engine {
+ public:
+  explicit Engine(const EngineCfg& c);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  // One step. ids / pos [M] (positions consecutive per sequence, the first at the slot's history), slot [B],
+  // seq_start [B + 1] (host). prefill: the step's kind (a prompt chunk) — false for decode-kind rows (decode, a draft
+  // source, verify). verify (decode kind, ≤ kMaxSeqRows rows a sequence): the GDP states record the rows instead of
+  // advancing (commit() keeps a prefix). Logit rows: every row (all_logits, M ≤ logit_rows), else `rows` (step rows,
+  // any order) if not empty, else the last row of each sequence. Returns device fp32 [R][kVocab] on both ranks (valid
+  // until the next step).
+  const float* step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                    const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows, bool prefill,
+                    bool verify = false);
+  int logit_rows_last() const { return R_; }
+  const float* step_logits() const { return LOG_; }
+  void put_logits(const float* rows, int R);  // the binding's split step: its logit rows given whole
+  // the last verify step: keep[b] of its rows of sequence b (≥ 1) — histories and the GDP records (core/cache.h)
+  void commit(const std::vector<int>& slots, const std::vector<int>& keep);
+  void reset(int slot);
+  long history(int slot) const { return hist_.at(slot); }
+  void set_history(int slot, long n);  // tests: rewind the positions (positional caches are rewritten)
+  // the round loop's target (core/spec.h): reserve / verify / commit; draft = the drafter's (model/mtp) when attached
+  SpecTarget target();
+  // the first drafts after a prompt (spec_begin): from each slot's held last prompt row
+  void draft_held(const std::vector<SpecSeq*>& q);
+  // P146 prefix checkpoints (core/cache.h)
+  bool ckpt_on() const { return cache_->ckpt_on(); }
+  void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
+  bool ckpt_save(int slot, int id);
+  long ckpt_restore(int slot, int id);
+  long ckpt_share(int dst, int id);
+  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
+  int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
+  size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
+  size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+  // server.checkpoint_inside (the binding's fill_ckpt): the next step — a prompt piece of slot's sequence alone — also
+  // saves the slot's state at d = `at` rounded down to kCiAlign into buffer id, when d lies in its rows' positions
+  // [max(1, p0), end); ckpt_inside_done() after it: d, or −1 (buffer id empty). kCiAlign 64: the indexer keys — the
+  // target's DSA layers' and the drafter's — are one row a 64-token block, and a checkpoint copies a block it ends
+  // inside (core/cache.h's open row) when it is taken: at a multiple of 64 there is none to copy before the step wrote
+  // it. ckpt_save at d before the step's kernels; then the step writes the state at d into the buffer itself: every GDP
+  // layer's core call holding row d − p0 split there (a prompt's rows give the same bits however they are split over
+  // calls — gdp.md: cut 100 | 37 | 163 and restored, P2960 too), the GDP state blob (S + conv) copied between the two
+  // pieces. Every other cache is one row a position, written by its own row (DSA KV, the indexer keys' per-token
+  // entries, the drafter's KV and keys — the drafter feeds each row with the token after it: row d − 1 gets the token
+  // at d, as a fill ending at d with next [token at d]): the rows below d stay where they are — the bytes a fill ending
+  // at d leaves, so a restore there reads on as the cold read.
+  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}, ci_done_ = -1; }
+  long ckpt_inside_done() const { return ci_done_; }
+
+  // ---- what the drafter (model/mtp, the mtp stream) reads from the target --------------------------------------------
+  // hidden(): the step's final-norm rows [M][3072] bf16 (the readout read + norm: the lm_head input, every row of the
+  // step); emb(): the step's input embedding rows [M][3072] bf16 after the all-reduce (image rows: the tower's) — the
+  // MTP's e of row p is the embedding of the token at p + 1 (docs/model.md "MTP drafter": image rows take the image
+  // embedding); embed / head: this rank's vocabulary half (rows rank · 131,072 …; MtpShared). The MTP layer's weights
+  // are the drafter's own load (Mtp::upload). After a plain / prefill step the engine feeds the drafter the step's
+  // rows (MtpRows: slot, pos0, n, row, next tokens — the last row's next is the caller's `next` or −1, held); after a
+  // verify's commit the kept rows go to the next draft() call (GLM-5.3-Flash's frame).
+  const bf16* hidden() const { return HN_; }
+  const bf16* emb() const;
+  const ModelW& model_w() const { return W_; }
+#if M5N_MTP
+  Mtp* mtp() { return mtp_; }
+#endif
+  Spec* spec = nullptr;  // the round loop the drafter writes q rows into (the binding's)
+  std::function<void(const std::vector<SpecSeq*>&)> draft;  // SpecTarget::draft without the drafter (tests)
+  bool has_drafter() const;
+  const std::vector<int>& last_ids() const { return ids_; }
+  const std::vector<int>& last_seq_start() const { return ss_; }
+  Comm& comm() { return *comm_; }
+  PComm& pcomm() { return *pc_; }
+  cudaStream_t stream() const { return s_; }
+  Caches& caches() { return *cache_; }
+  DsaKv dsa_kv(int dsa_layer) const;      // the layer's KV view (kernels/dsa; this rank's pages)
+  DsaKeys dsa_keys(int dsa_layer) const;  // the layer's indexer key view
+  int rank() const { return c_.rank; }
+  const EngineCfg& cfg() const { return c_; }
+  // the tokens after each sequence's last row of the next step (−1 / not given = not known yet: the drafter holds the
+  // row) — consumed by step()
+  std::vector<int> next_after;
+  // vision (model/vision.h): the tower on the rank that holds it (null on the other); set_input_embeds: the next
+  // step's rows whose input embedding is the given one (prompt rows: image tokens), emb device bf16 [rows][3072] on the
+  // tower's rank (the staging rows), null on the other (zeros: the all-reduce gives the rows exactly). The next step()
+  // only (a prompt step: eager, no lanes, never the decode path's graph).
+  Vision* vision() { return vis_.get(); }
+  void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
+
+  // ---- tests ------------------------------------------------------------------------------------------------------
+  // taps (eager steps only): rows of the step (empty: off) → after each step, per block b the reference's keys
+  // (tools/ref/m5n_ref.py): b<b>.mix.in / .mix.out / .ffn.in / .ffn.out / .res, MoE .moe.c / .moe.ids / .moe.w /
+  // .moe.lat / .moe.routed / .moe.shared, GDP .gdp.o / .gdp.y (both ranks' heads: a gather — a collective, both ranks
+  // call taps()), DSA .dsa.o / .idx.nsel / .idx.topk, and embed / hidden
+  void set_taps(const std::vector<int>& rows);
+  struct TapOut {
+    std::string name;
+    const void* d;
+    std::vector<long> shape;  // [rows, …]
+    int dtype;                // 0 bf16, 1 fp32, 2 int32
+  };
+  std::vector<TapOut> taps();  // (a collective when GDP blocks were tapped)
+  std::string plan_info(bool full) const { return info_ + (full ? "\n" + desc_ : std::string()); }
+  std::string table() const { return prog_.table(); }
+  // P125: the pool after the warm-up (free memory less reserve_gib) — chunks; then the post-load check
+  size_t kv_pool_init(double reserve_gib, double max_gib);
+  void warm();                       // the serving shapes' eager runs and graph captures (kv_pool_init's warm)
+  // the warm-up's end (the binding's, after its serving rounds — prompts, first tokens, draft rounds): the step and
+  // draft graphs held now are the kept set (an idle mem_reclaim keeps them); rounds_gib: MemAvailable the serving
+  // rounds took, draft_made: the draft graphs they captured — rounds_gib ÷ draft_made bounds a draft graph's size from
+  // above (the post-load check's draft-graph budget: (cap − kept) × that)
+  void warm_end(double rounds_gib, long draft_made);
+  std::vector<double> mem_free();    // MemAvailable GiB of every rank (a collective); below the hard floor: no new graphs
+  // iface mem_reclaim: the step and draft graphs outside the warm-up set let go (the warm-up's replay on), then also
+  // (the binding's: e.g. torch's cached blocks), then the heap's free pages back to the system (malloc_trim — rank 0:
+  // the server's Python heap too)
+  double mem_reclaim(const std::function<void()>& also = {});
+  size_t kv_free() const { return cache_->free_chunks(); }
+  size_t kv_total() const { return cache_->total_chunks(); }
+  size_t kv_held(int slot) const { return cache_->held(slot); }
+  size_t kv_need(long tokens) const { return cache_->need(tokens); }
+  size_t kv_sole(int slot) const { return cache_->sole(slot); }
+  size_t kv_shared(long q) const { return cache_->share_maps(q); }
+  size_t kv_copies(long q) const { return cache_->share_copies(q); }
+  size_t weight_bytes() const { return W_.bytes; }
+
+  struct Bufs;  // layer.h
+
+  // (layer.cc's op lambdas)
+  // (ld: the source's row stride in bytes, 0 = row_bytes)
+  void tap(const char* name, int block, const void* src, size_t row_bytes, std::vector<long> shape, int dtype,
+           cudaStream_t s, size_t ld = 0);
+  bool tapping(const PCtx& c) const { return !tap_rows_.empty() && c.lane < 0 && c.sid == 0; }
+
+ private:
+  EngineCfg c_;
+  std::unique_ptr<Weights> w_;
+  std::unique_ptr<Comm> comm_;
+  std::unique_ptr<PComm> pc_;
+  cudaStream_t s_ = nullptr;
+  ModelW W_;
+  std::unique_ptr<Vision> vis_;
+  std::unique_ptr<KvPool> pool_;
+  std::unique_ptr<Caches> cache_;
+  int k_kv_ = -1, k_keys_ = -1, k_gdp_ = -1, k_idxws_ = -1;
+  Program prog_;
+  GraphCache graphs_;
+  StepInputs si_;
+  Lanes lanes_;
+  std::vector<DsaKv> kv_;     // per DSA layer (after Caches::ready)
+  std::vector<DsaKeys> keys_;
+  // workspaces
+  GemmWs gws_;
+  MoeScratch* msc_ = nullptr;
+  void* dsa_ws_ = nullptr;
+  void* idx_ws_ = nullptr;
+  size_t idx_ws_bytes_ = 0;
+  std::unique_ptr<Bufs> b_;
+  size_t buf_bytes_ = 0;  // the step buffers' device bytes
+  bf16* HN_ = nullptr;
+  float* LOG_ = nullptr;
+  // the drafter
+#if M5N_MTP
+  Mtp* mtp_ = nullptr;  // (owned)
+#endif
+  std::vector<MtpRowsT> mrows_;  // the last commit's kept rows (the next draft())
+  bool mrows_open_ = false;
+  bf16* hold_ = nullptr;         // per slot the held last row's hidden [slots][3072]
+  std::vector<long> hold_pos_;   // its position (−1 none)
+  // the step's device inputs (StepInputs blocks)
+  int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_npend_ = nullptr;
+  int* d_lss_ = nullptr;                // [kMaxLanes][2] lane seq_start {0, n} + [2][2] checkpoint_inside pieces
+  DsaSeq *d_dseq_ = nullptr, *d_ldseq_ = nullptr;  // [slots] / [kMaxLanes]
+  GdpState** d_gst_ = nullptr;          // [kGdpLayers][B]: the state of sequence b's slot
+  GdpRec** d_grec_ = nullptr;
+  GdpState* d_gst_tbl_ = nullptr;       // [kGdpLayers][slots] fixed
+  GdpRec* d_grec_tbl_ = nullptr;
+  GdpState** d_fst_ = nullptr;          // flush (gdp_commit of pending verify rows): [kGdpLayers · B]
+  GdpRec** d_frec_ = nullptr;
+  int* d_fn_ = nullptr;
+  // the step (host)
+  int M_ = 0, B_ = 0, R_ = 0, maxpos_ = 0;
+  int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
+  bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
+  int* d_vrows_ = nullptr;  // vision: the given rows (device [max_rows]), their count, the embeddings
+  int nv_ = 0;
+  const bf16* vemb_ = nullptr;
+  std::vector<int> vrows_;
+  bool prefill_ = false, verify_ = false;
+  std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
+  std::vector<DsaSeq> dseq_, ldseq_;
+  std::vector<int> lss_, lane_maxpos_;
+  std::vector<long> hist_;
+  std::vector<int> vslots_, vp0_, vn_;  // the last verify step's sequences (commit)
+  // server.checkpoint_inside (ckpt_inside): the request for the next step; this step's save — buffer ci_id_ (−1: none)
+  // of slot ci_slot_ at step row ci_row_ (> 0), inside the GDP core call of rows [ci_lo_, ci_hi_) (a lane, else the
+  // step); the two pieces' seq_start {0, ci_row_ − ci_lo_}, {0, ci_hi_ − ci_row_} at d_lss_ + 2 · kMaxLanes (+ 2)
+  struct CiReq {
+    int slot = -1;
+    long at = 0;
+    int id = -1;
+  };
+  CiReq ci_req_;
+  long ci_done_ = -1;
+  int ci_id_ = -1, ci_slot_ = -1, ci_row_ = 0, ci_lo_ = 0, ci_hi_ = 0;
+  void ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prefill, bool verify);
+  bool ci_at(const PCtx& c) const;      // this GDP core call holds the saved row
+  void ci_copy(int gdp_layer, cudaStream_t s);  // the slot's live GDP state blob → the buffer's
+  std::string info_, desc_;
+  // memory (DeepSeek-V4.1's form): the warm-up's graphs and what they took, the captures logged
+  size_t warm_graphs_ = 0;
+  double warm_graph_gib_ = 0;
+  size_t warm_draft_graphs_ = 0;  // warm_end: the draft graphs kept
+  double draft_graph_gib_ = 0;    // … and one's size at most (GiB)
+  bool warm_pinned_ = false;      // warm_end ran: mem_reclaim keeps the warm-up's graphs
+  long graphs_said_ = 0;
+  // taps
+  std::vector<int> tap_rows_;
+  int* d_tap_rows_ = nullptr;
+  int tap_cap_ = 0;
+  struct Tap {
+    void* d = nullptr;
+    size_t row = 0, cap = 0;
+    std::vector<long> shape;
+    int dtype = 0;
+    bool fresh = false;
+  };
+  std::map<std::string, Tap> taps_;
+  void* tap_gather_ = nullptr;  // taps(): the heads' gather [2][rows][1536] bf16
+  size_t tap_gather_cap_ = 0;
+
+  void build_program();  // layer.cc
+  void alloc_buffers();
+  void flush_gdp(const std::vector<int>& slots);  // pending verify rows into the states (gdp_commit)
+  void drop_mrows(int slot);
+  void run_step();
+  double graph_budget_gib() const;
+  double draft_budget_gib() const;
+  void mtp_after_step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                      const std::vector<int>& ss, const std::vector<long>& end, bool prefill, bool img);
+  void mtp_before_step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                       const std::vector<int>& ss, bool verify);
+};
+
+}  // namespace PLUS_NS
