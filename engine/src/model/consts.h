@@ -6,7 +6,8 @@
 #pragma once
 
 constexpr int kHidden = 3072;                    // dim
-constexpr int kVocab = 262144, kVocabHalf = kVocab / 2;  // tekken v15 (1,000 special ids first)
+constexpr int kVocab = 262144, kVocabHalf = kVocab / 2;  // tekken v15 (1,000 special ids first); TP2: a rank's half
+constexpr int kDenseHidden = 12288, kSharedHidden = 4096;  // dense FFN / shared expert hidden (a rank: ÷ world)
 constexpr int kSubLayers = 72;                   // hybrid_layer_pattern's sublayers
 constexpr int kBlocks = 40;                      // mixer + at most one FFN (F/common/layer_pattern.py)
 constexpr int kGdpLayers = 32, kDsaLayers = 8, kMoeLayers = 28, kDenseLayers = 4;

@@ -67,6 +67,10 @@
 // row (elementwise: the same sums as two); lm_head vocab half → the fp32 logit rows all-gathered.
 // Collectives a step (both ranks in the same order): embed AR, u AR, [candidates AG], partials AG, MoE AR, logits AG
 // ([…]: a row past 2048 positions). feed(): embed AR, u AR.
+// tp 1 (one GPU, tools/tensor_table.py --world 1: every tensor whole): mtp_linear [3072, 6144] over [rms(e) ‖ rms(h)]
+// at once, the experts' and the shared expert's whole hidden, every KV row / key here (the list is the selection,
+// dsa_attn writes o — no partials), the whole vocabulary's embedding and head (logits straight into the rows); no
+// gather issued, the all-reduces pass through (core/comm world 1).
 #pragma once
 #include <cuda_runtime.h>
 
@@ -89,11 +93,11 @@ constexpr int kMtpMaxRows = 128;  // step-0 rows of one draft call at most (Σ k
 
 enum MtpHead : int {
   kMtpHeadTarget = 0,  // the target's lm_head half (bf16, fp32 logits — the official form)
-  kMtpHeadNvfp4 = 1,   // a draft-only NVFP4 copy of it (kernels/linear lin_make_nvfp4; 0.21 GiB a rank)
+  kMtpHeadNvfp4 = 1,   // a draft-only NVFP4 copy of it (kernels/linear lin_make_nvfp4; 0.21 GiB a rank, tp 1 0.42)
 };
 
 struct MtpCfg {
-  int rank = 0, tp = 2;        // this rank of the pair
+  int rank = 0, tp = 2;        // this rank of the pair (tp 1: one GPU — every tensor whole)
   int slots = 16;              // sequence slots (the target's); ≤ 64 (the NVFP4 head's decode kernel)
   long max_pos = 1 << 20;      // positions a slot holds (the target's context)
   long slack = 256;            // the target Caches' slack positions (≥ ndraft − 1: the chain's rows past q.pos − 1)
@@ -109,7 +113,7 @@ struct MtpCfg {
 // What the target lends (owned by the model; valid while the drafter lives).
 struct MtpShared {
   const bf16* embed = nullptr;        // this rank's tok_embeddings rows [vocab_rows][3072] bf16
-  int vocab_off = 0, vocab_rows = 0;  // first id of those rows, how many (131,072)
+  int vocab_off = 0, vocab_rows = 0;  // first id of those rows, how many (131,072; tp 1: 0, 262,144)
   int vocab = 262144;                 // full vocabulary (logit rows after the gather)
   const Lin* head = nullptr;          // this rank's lm_head half (bf16 Lin, rows vocab_off …; lin_forward_f32)
   PComm* comm = nullptr;              // collectives (rank / world from MtpCfg; a one-GPU stand-in in tests)

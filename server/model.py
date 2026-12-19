@@ -9,8 +9,9 @@ NAME = "Mistral-5-Nano"
 MAX_CONTEXT = 1048576
 
 # MODEL: ranks (cluster.world) the engine builds for — init(cfg) fails for any other world (docs/iface.md §3). The
-# model's own code (head / vocabulary halves, position owners) is written for these.
-WORLDS = (2,)
+# model's own code (head / vocabulary halves, position owners) is written for these: 2 = the pair (the default), 1 = one
+# GB10 with every tensor whole (cluster.world = 1; its own gate and golden — TP1 sums in another order than TP2).
+WORLDS = (1, 2)
 
 # MODEL: drafts a round of the model's drafter (its block − 1; vLLM's num_speculative_tokens). 0 = no drafter: the
 # server decodes plainly whatever decode.draft says. Every slot verifies up to DRAFTS + 1 rows a round, so the engine
@@ -80,27 +81,50 @@ ROUND_VERIFY_MS = {1: ((1, 18.48), (2, 20.10), (3, 21.22), (4, 22.75)),
                    4: ((4, 23.95), (8, 28.74), (12, 31.58), (16, 34.60)),
                    16: ((16, 40.73), (32, 51.56), (48, 60.08), (64, 68.77))}
 ROUND_REST_MS = ((1, 3.13), (4, 5.54), (16, 10.18))
+# A world's own round-cost table, the same form ({world: …}; a world without one takes TP2's above and the start line
+# says so — verify_note). World 1 (one GB10): measured 12-19 on B (tp1 node stage, step_prof --seqs 1,4,16 --ctx 8192
+# --reps 96 --turns 8, prose + code at the serving sampling, the defaults; results/runs/2026-12-19-engine19/tp1-node/
+# eng.log): the verify walls ([width], prose) and the rest of a round (draft + accept + commit, the mean of prose and code)
+ROUND_VERIFY_MS_W = {1: {1: ((1, 30.82), (2, 32.97), (3, 35.79), (4, 38.21)),
+                         4: ((4, 41.52), (8, 49.52), (12, 56.40), (16, 62.21)),
+                         16: ((16, 69.00), (32, 87.98), (48, 101.57), (64, 113.18))}}
+ROUND_REST_MS_W = {1: ((1, 5.10), (4, 8.48), (16, 14.26))}
 DRAFT_RATES = (0.684, 0.600, 0.537)   # r_1 … r_3
 DRAFT_TH = (0.35, 0.39)               # P684 / P809 th[2], th[3]
 
 
+def _world(S):
+    """the served world: S's cluster.world; S None (tests): the run's (XX_WORLD, else 2 — engine/tests/ext.py run_world)"""
+    if S is not None:
+        return int(S["cluster"]["world"])
+    import os
+    import names  # (server/names.py, stdlib only: the environment prefix)
+    return int(os.environ.get(names.env("WORLD")) or 2)
+
+
 def draft_args(S):
     """MODEL: draft_init's args (docs/iface.md §1.2; engine/tests/bind/engine.cpp): round_cost (ms by B = 1 … slots and
-    R = 0 … rmax verify rows, flattened — server/dspark_cost.py over the tables above), rmax, rate (r_1 …), th (drafts
-    2 …). S None (tests): the serving defaults' slots (serve.toml < serve.model.toml) — the tests run the served rule."""
+    R = 0 … rmax verify rows, flattened — server/dspark_cost.py over the tables above: the world's own when it has one,
+    ROUND_VERIFY_MS_W), rmax, rate (r_1 …), th (drafts 2 …). S None (tests): the serving defaults' slots (serve.toml <
+    serve.model.toml) — the tests run the served rule."""
     import dspark_cost  # (common server/, stdlib only)
-    if S is None:
+    w = _world(S)
+    if S is None:  # (the run's world's defaults: serve.model.toml [world.<N>] tables when it has them)
         import settings  # (server/settings.py, stdlib only)
-        S = settings.defaults()[0]
+        S = settings.defaults(world=w)[0]
     slots = int(S["server"]["slots"])
     rmax = dspark_cost.rmax_of(slots, DRAFTS)
-    return {"round_cost": dspark_cost.round_cost(slots, rmax, ROUND_VERIFY_MS, ROUND_REST_MS), "rmax": rmax,
+    vm, rm = ROUND_VERIFY_MS_W.get(w, ROUND_VERIFY_MS), ROUND_REST_MS_W.get(w, ROUND_REST_MS)
+    return {"round_cost": dspark_cost.round_cost(slots, rmax, vm, rm), "rmax": rmax,
             "rate": list(DRAFT_RATES), "th": list(DRAFT_TH)}
 
 
 def verify_note(S):
     """the start line's words for how a round's drafts are verified"""
-    return "verify lengths by the round-cost table (drafter rule 12-13)"
+    w = _world(S)
+    own = w == 2 or w in ROUND_VERIFY_MS_W
+    return "verify lengths by the round-cost table (drafter rule 12-13" + ("" if own else
+                                                                          f"; world {w}: TP2's table, its own not measured") + ")"
 
 
 def init_extra(S):
@@ -122,11 +146,12 @@ ENGINE_GIB = 34.1    # rank 0 at a 4096-row chunk, 1M context: the S3 gate's Mem
 CHUNK_GIB = 1.1      # per 4096 chunk rows above 4096: step buffers 0.92 (measured 1.83 GiB at 8192 rows without the
                      # logit rows) + MoE scratch 0.2
 # growing caches a token on one rank: 8 DSA layers + the MTP layer × (528 B KV row + 132 B indexer key), split by
-# position (each rank half)
-TOKEN_BYTES = 9 * (528 + 132) / 2
-# a slot's GDP state on one rank (32 layers): S + conv 443,904 B and the verify records 16 × 44,592 B a layer — made at
-# start for every slot (kernels/gdp gdp_state_bytes / gdp_rec_bytes; 35.3 MiB a slot)
-SLOT_BYTES = 32 * (443904 + 16 * 44592)
+# position (world 2: each rank half; world 1: every position on the one rank) — {world: bytes} (settings.per_world)
+TOKEN_BYTES = {2: 9 * (528 + 132) / 2, 1: 9 * (528 + 132)}
+# a slot's GDP state on one rank (32 layers): S + conv 443,904 B and the verify records 16 × 44,592 B a layer at 12 heads
+# a rank — made at start for every slot (kernels/gdp gdp_state_bytes / gdp_rec_bytes; 35.3 MiB a slot); world 1 holds
+# all 24 heads: twice (70.6 MiB a slot)
+SLOT_BYTES = {2: 32 * (443904 + 16 * 44592), 1: 2 * 32 * (443904 + 16 * 44592)}
 MEM_GROUPS = []     # [(label, (tensor_table block names, ...)), ...]
 
 
@@ -158,9 +183,18 @@ CKPT_INDEX = "consolidated.safetensors.index.json"
 RANK0_GIB = 1.0
 
 
-def engine_gib(chunk, rank=0):
-    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (rank 1 holds no vision tower)."""
-    return ENGINE_GIB - (2.9 if rank else 0.0) + max(0, chunk - 4096) * CHUNK_GIB / 4096
+# world 1 (one GB10), measured 12-19 on B (tp1 node stage, the server at world 1: chunk 8192, 64 logit rows, 16 slots,
+# 1M context): MemAvailable 117.46 → 51.63 GiB at ready = 65.83, less the start's pool (592 chunks, 1.16 GiB), the 16
+# slots' GDP state (1.10 GiB) and CHUNK_GIB for the rows past 4096 (1.1) = 62.5 (the engine's own sizes gave 61.8:
+# weights 54.54 with P4680's copies, MTP 2.11, vision 3.11, buffers)
+ENGINE_GIB_W1 = 62.5
+
+
+def engine_gib(chunk, rank=0, world=2):
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2: rank 1 holds no vision tower;
+    world 1: the one rank holds every tensor — ENGINE_GIB_W1)."""
+    base = ENGINE_GIB_W1 if world == 1 else ENGINE_GIB - (2.9 if rank else 0.0)
+    return base + max(0, chunk - 4096) * CHUNK_GIB / 4096
 
 
 # MODEL: checks/server_check.py — the media the model reads ("image", "video"; () = text only) and the prompt rows of

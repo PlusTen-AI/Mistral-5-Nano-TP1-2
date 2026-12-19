@@ -8,7 +8,8 @@ namespace PLUS_NS {
 constexpr int kSfJoin = kHidden + kMoeLatent;  // SF's row (elements) while P4670 moe_join is on: shared ‖ latent partial
 constexpr int kRwp = 96;                        // RWP's row (bytes): ids at 0, weights at 48
 
-// [max_rows][…] each (row bytes in the comments); taps-only buffers are made at the first set_taps.
+// [max_rows][…] each (row bytes in the comments); taps-only buffers are made at the first set_taps. World 1 (model.h):
+// the GDP rows at 24 heads, H1 at the dense 12288; CAND2, PART, LSE, PART2, LSE2, LOGH not made (null; ids −1).
 struct Engine::Bufs {
   bf16* S;               // the three residual streams [3][3072] 18 KiB (kernels/wres: in place)
   bf16* E;               // the input embedding 6 KiB (vocab half, then the all-reduce)
@@ -18,8 +19,8 @@ struct Engine::Bufs {
   uint8_t *FQ, *FQS;     // the FFN read's MXFP8 bytes (dense / shared w1 activation): e4m3 3072 · ue8m0 96
   bf16* U;               // a mixer's output 6 KiB (after its all-reduce)
   // GDP
-  bf16* Y;               // the merged projection [9264] 18,528 B
-  bf16* CORE;            // the gated-norm output [768] (this rank's 12 heads)
+  bf16* Y;               // the merged projection [9264] 18,528 B (world 1: [18528])
+  bf16* CORE;            // the gated-norm output [768] (this rank's 12 heads; world 1: [1536], 24)
   // DSA
   bf16* QKV;             // q 4096 | k 256 | v 256
   bf16* QN;              // the indexer query's LayerNorm₃₀₇₂ 6 KiB
@@ -32,9 +33,9 @@ struct Engine::Bufs {
   int *IDX, *CNT;        // the merged selection [2048] · its count
   float *PART, *LSE;     // this rank's partial [16][256] fp32 16 KiB · lse [16]
   float *PART2, *LSE2;   // both ranks' [2][4096] · [2][16] (rank order)
-  bf16* O;               // the merged attention output [4096] (wo's input)
+  bf16* O;               // the merged attention output [4096] (wo's input; world 1: dsa_attn's own)
   // FFN
-  bf16* H1;              // dense / shared w1 output (clamped ReLU²) [6144] / [2048]
+  bf16* H1;              // dense / shared w1 output (clamped ReLU²) [6144] / [2048] (world 1: [12288] / [4096])
   bf16* F;               // dense w2 output (after its all-reduce) 6 KiB
   // the MoE's shared w2 output [3072] 6 KiB (after its all-reduce) — P4670 moe_join: [shared 3072 | the experts'
   // latent partial 768] 7,680 B a row, both all-reduced in one call (the buffer's program rows re-typed per step)

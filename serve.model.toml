@@ -87,3 +87,12 @@ budget_max = 0
 # (old = new; operators' files keep working), e.g.
 # [alias]
 # "decode.block" = "draft.block"
+
+[world.1.server]
+# world 1 (one GB10, every tensor whole; boss 12-19): 8 requests at once and a pool that leaves ≈ 20 GiB available
+# at ready, like Glimmer's TP1 — the pool costs ≈ 5.6 KB a token on the one node (every position: DSA + index keys + MTP,
+# 5,940 B), so 31 GiB ≈ 5.57M tokens; the engine at world 1 is ≈ 62.5 GiB (B 12-19, ENGINE_GIB_W1) and the uncapped pool
+# left 10.8 GiB at ready (39.7 GiB, 7.13M tokens) → 31 GiB leaves ≈ 20 GiB (B 12-19, the completion run: 15,872 chunks
+# ≈ 5.57M tokens, MemAvailable 20.9 GiB at ready, post-load check 19.07 ≥ 2.0)
+slots = 8
+kv_pool_gib = 31

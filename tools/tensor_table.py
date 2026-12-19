@@ -2,7 +2,7 @@
 """tensor_table.py — loader tensor table (TSV) for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, the Mistral-format
 consolidated-0000N-of-00004.safetensors + params.json). Stdlib only.
   python3 tools/tensor_table.py <checkpoint dir> <out.tsv> [--world W] [--headers DIR]
-  --world W     ranks (default 2: server/model.py WORLDS)
+  --world W     ranks (default 2; server/model.py WORLDS: 1 or 2)
   --headers DIR every shard's header from a header cache (<file>.hdr.json + .len (the 8-byte header length) + .size;
                 tools/newmodel/fetch.py's form) instead of the shards; params.json and the index still from <checkpoint
                 dir> (a folder with those two files is enough: the table needs no tensor bytes)
@@ -47,6 +47,9 @@ TP2 placement (plan.md §4; docs/model.md):
   trunk's
 - vision tower: rank 0 only (own:0 — the vis stream's choice, vis.md: no per-layer all-reduces; rank 1 writes zero
   rows for the images and the vocabulary-split embedding's all-reduce adds them; 3.11 GiB bf16 on rank 0)
+World 1 (--world 1, cluster.world 1: one GB10): the same rules in one part — every tensor whole on the one rank (the
+vision tower's own:0 there too); the table's rows are the same as TP2's (the rules are world-free: the loader,
+core/weights.cc, cuts by the world it is given), so --world only changes the per-rank byte lines.
 The qscale linears' scale tensors follow their weight's split: [N, K/32] by rows with d0, by its K/32 columns with d1
 (every split a whole number of 32-blocks: checked)."""
 import glob

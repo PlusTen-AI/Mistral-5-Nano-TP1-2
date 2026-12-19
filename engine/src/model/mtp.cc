@@ -29,6 +29,10 @@
 // step k drawn only while lengths() could verify some sequence's draft k + 1 (model/mtp_len.h mtp_len_more, from the
 // drafts' q probabilities so far): every verify length and draft as the whole chain's — a step no round verifies (c 4:
 // the third draft in most rounds, ~1.9 ms) is not drawn; the cost a round, one read-back a drawn step.
+// tp 1 (one GPU: every tensor whole — mtp.h): the front's X = [rms(e) ‖ rms(h)] [rows][6144] and mtp_linear once over
+// K 6144 (no partials); the shared expert's 4096 and the experts' 4096 whole; the DSA of one rank (its list is the
+// selection: idx_merge of one list; dsa_attn writes o itself — no partials, no merge); the head over the whole
+// vocabulary straight into the logit rows. No gather is issued (the embed / u / MoE all-reduces pass through Comm).
 #include "model/mtp.h"
 
 #include <algorithm>
@@ -55,7 +59,6 @@ constexpr int kQ = kDsaHeads * kDsaDim;              // 4096: q (16 heads × 256
 constexpr int kQkv = kQ + 2 * kDsaDim;               // 4608: wq ‖ wk ‖ wv
 constexpr int kIq = kIdxHeads * kIdxDim;             // 512: indexer wq_b
 constexpr int kKw = kIdxDim + kIdxHeads;             // 132: indexer [wk ‖ weights_proj]
-constexpr int kSh = 2048;                            // shared expert hidden a rank (4096 / 2)
 constexpr int kMb = kMoeLatent + kH;                 // 3840: a row's values in the one MoE all-reduce (latent + shared)
 constexpr float kEps = 1e-5f;                        // norm_eps
 constexpr int kKeyBlock = 64 * kIdxKeyRow;           // 8448: 64 index keys (codes in MMA order, then 64 fp32 scales)
@@ -99,6 +102,7 @@ struct Mtp::Impl {
   MtpCfg c;
   MtpShared sh;
   int V = 0, VH = 0, S = 0, ND = 0, FR = 0, R = 0;
+  int SH = 0, LK = 0;  // shared expert hidden a rank (4096 / tp), mtp_linear's K a rank (6144 / tp: [e ‖ h] or a half)
 
   // ---- weights (this rank; all owned) ----
   GemmLin lin, qkv, q_v, kv_v, wo, iq, sh1, sh2;  // MXFP8 W8A8 (q_v / kv_v: row views of qkv, not owned)
@@ -183,11 +187,12 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
   auto& P = *p_;
   P.c = c, P.sh = sh;
   if (c.ndraft < 1 || c.ndraft > kMtpMaxDraft || c.max_rows < 1 || c.max_rows > kMtpMaxRows || c.slots < 1 ||
-      c.slots > 64 || c.tp != 2 || c.rank < 0 || c.rank >= c.tp || c.slack < c.ndraft - 1 || !sh.embed || !sh.head ||
-      !sh.comm || !sh.s)
-    qlog::fail("mtp", "config: ndraft %d (1…%d) · max_rows %d (1…%d) · slots %d (1…64) · tp %d (2) rank %d · slack %ld "
-               "· shared pieces", c.ndraft, kMtpMaxDraft, c.max_rows, kMtpMaxRows, c.slots, c.tp, c.rank, c.slack);
+      c.slots > 64 || (c.tp != 1 && c.tp != 2) || c.rank < 0 || c.rank >= c.tp || c.slack < c.ndraft - 1 || !sh.embed ||
+      !sh.head || !sh.comm || !sh.s)
+    qlog::fail("mtp", "config: ndraft %d (1…%d) · max_rows %d (1…%d) · slots %d (1…64) · tp %d (1 or 2) rank %d · slack "
+               "%ld · shared pieces", c.ndraft, kMtpMaxDraft, c.max_rows, kMtpMaxRows, c.slots, c.tp, c.rank, c.slack);
   P.V = sh.vocab, P.VH = sh.vocab_rows, P.S = c.slots, P.ND = c.ndraft, P.R = c.rank;
+  P.SH = kSharedHidden / c.tp, P.LK = 2 * kH / c.tp;  // (TP2: 2048, 3072)
   P.FR = std::max(c.max_rows, c.feed_rows);
   if (P.VH * c.tp != P.V || sh.head->n != P.VH || sh.head->k != kH || P.VH % 4)
     qlog::fail("mtp", "vocab %d · half %d · lm_head %d×%d", P.V, P.VH, sh.head->n, sh.head->k);
@@ -198,24 +203,27 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
   auto bf = [&](size_t n) { b += n * 2; return dmalloc<bf16>(n); };
   auto f32 = [&](size_t n) { b += n * 4; return dmalloc<float>(n); };
   auto i32 = [&](size_t n) { b += n * 4; return dmalloc<int>(n); };
-  P.E = bf(FR * kH), P.X = bf(FR * kH), P.U = bf(FR * kH), P.A = bf(FR * kH), P.KV = bf(FR * 2 * kDsaDim);
+  P.E = bf(FR * kH), P.X = bf(FR * P.LK), P.U = bf(FR * kH), P.A = bf(FR * kH), P.KV = bf(FR * 2 * kDsaDim);
   P.KW = bf(FR * kKw);
   P.AL = bf(S * kH), P.KWL = bf(S * kKw), P.Q = bf(S * kQ), P.Y = bf(S * kH), P.IQ = bf(S * kIq), P.O = bf(S * kQ);
-  P.NF = bf(S * kH), P.C = bf(S * kH), P.Z = bf(S * kMoeLatent), P.MB = bf(S * kMb), P.SH1 = bf(S * kSh);
+  P.NF = bf(S * kH), P.C = bf(S * kH), P.Z = bf(S * kMoeLatent), P.MB = bf(S * kMb), P.SH1 = bf(S * P.SH);
   P.LN = bf(S * kMoeLatent), P.RT = bf(S * kH);
   P.UC = bf(ND * S * kH), P.ATT = bf(ND * S * kH), P.RR = bf(ND * S * kH), P.G = bf(ND * S * kH), P.pend = bf(S * kH);
   P.Q8 = dmalloc<uint8_t>(S * kIq), b += S * kIq;
   P.WQ = f32(S * kIdxHeads), P.PART = f32(S * kQ), P.LSE = f32(S * kDsaHeads), P.PX = f32(2 * S * kQ);
-  P.LX = f32(2 * S * kDsaHeads), P.LG = f32(S * kMoeExperts), P.WT = f32(S * kMoeTopK), P.LH = f32(S * P.VH);
+  // (LH: the head's vocabulary part before the gather — tp 1 writes the logit rows themselves)
+  P.LX = f32(2 * S * kDsaHeads), P.LG = f32(S * kMoeExperts), P.WT = f32(S * kMoeTopK);
+  P.LH = f32(c.tp > 1 ? S * P.VH : 1);
   P.LF = f32(ND * S * P.V), P.PRB = f32(ND * S);
   P.CAND = dmalloc<DsaCand>(S * kDsaTop), P.C2 = dmalloc<DsaCand>(2 * S * kDsaTop), b += 3 * S * kDsaTop * sizeof(DsaCand);
   P.IDX = i32(S * kDsaLd), P.CNT = i32(S), P.IDS = i32(S * kMoeTopK), P.TOK = i32(ND * S);
   CUDA_CHECK(cudaHostAlloc(&P.htok, ND * S * sizeof(int), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&P.hprb, ND * S * sizeof(float), cudaHostAllocDefault));
-  P.ws = gemm_ws_alloc(int(FR), kQ, kSh);
-  b += FR * kQ + FR * kQ / 32 * 4 + size_t(kGemmMaxDecRows) * kSh * 2;
-  P.msc = moe_scratch(int(S));
-  b += moe_scratch_bytes(int(S));
+  const size_t wk = size_t(std::max(kQ, P.LK));  // the widest bf16 activation k (TP2: wo's 4096; tp 1: mtp_linear's 6144)
+  P.ws = gemm_ws_alloc(int(FR), int(wk), P.SH);
+  b += FR * wk + FR * wk / 32 * 4 + size_t(kGemmMaxDecRows) * P.SH * 2;
+  P.msc = moe_scratch(int(S), kMoeHidden / c.tp);
+  b += moe_scratch_bytes(int(S), kMoeHidden / c.tp);
   P.in.init({FR * 4, FR * 4, FR * 4, FR * 8, FR * 8, ND * S * sizeof(DsaSeq), S * 4, S * 4, ND * S * 4, S * 4, S * 4,
              S * 4, S * 4, S * 8, ND * S * 8});
   CUDA_CHECK(cudaEventCreate(&P.ev0));
@@ -269,7 +277,7 @@ void Mtp::bind(const Caches& c) {
   uint8_t* k0 = c.row_at(P.k_kv, 0, 0, p0);
   uint8_t* b0 = c.row_at(P.k_keys, 0, 0, p0);
   if (!k0 || !b0) qlog::fail("mtp", "cache rows of rank %d missing", P.R);
-  const long local = (P.c.max_pos + 2L * kDsaPage - 1) / (2L * kDsaPage) * kDsaPage;  // a slot's local rows
+  const long tp = P.c.tp, local = (P.c.max_pos + tp * kDsaPage - 1) / (tp * kDsaPage) * kDsaPage;  // a slot's local rows
   long long sk = local * kDsaRow, sb = local / 64 * kKeyBlock;
   if (P.S > 1) sk = c.row_at(P.k_kv, 0, 1, p0) - k0, sb = c.row_at(P.k_keys, 0, 1, p0) - b0;
   if (sk <= 0 || sk % kDsaRow || sb <= 0 || sb % kKeyBlock)
@@ -299,13 +307,13 @@ void Mtp::upload(const Weights& W) {
     b += size_t(L.npad) * L.k * 2;
     return L;
   };
-  P.lin = mx({"mtp_linear.weight"}, kH, kH);  // this rank's half of [e ‖ h] (tensor table d1)
+  P.lin = mx({"mtp_linear.weight"}, kH, P.LK);  // this rank's half of [e ‖ h] (tensor table d1; tp 1: all 6144)
   P.qkv = mx({a + "wq.weight", a + "wk.weight", a + "wv.weight"}, kQkv, kH);
   P.q_v = view(P.qkv, 0, kQ), P.kv_v = view(P.qkv, kQ, 2 * kDsaDim);
   P.wo = mx({a + "wo.weight"}, kH, kQ);
   P.iq = mx({i + "wq_b.weight"}, kIq, kH);
-  P.sh1 = mx({kP + "shared_experts.w1.weight"}, kSh, kH);
-  P.sh2 = mx({kP + "shared_experts.w2.weight"}, kH, kSh);
+  P.sh1 = mx({kP + "shared_experts.w1.weight"}, P.SH, kH);
+  P.sh2 = mx({kP + "shared_experts.w2.weight"}, kH, P.SH);
   P.ikw = lb({i + "wk.weight", i + "weights_proj.weight"}, kKw, kH);
   P.router = lb({kP + "gate.weight"}, kMoeExperts, kH);
   P.down = lb({kP + "routed_expert_down_proj.weight"}, kMoeLatent, kH);
@@ -324,7 +332,7 @@ void Mtp::upload(const Weights& W) {
       qlog::fail("mtp", "router_biases: %zu B", v.size());
     P.rbias = reinterpret_cast<float*>(up(v)), b += v.size();
   }
-  P.ex = moe_upload(W, kP), b += moe_expert_bytes();
+  P.ex = moe_upload(W, kP), b += moe_expert_bytes(kMoeHidden / W.world());
   // P3320: the layer's linears also as NVFP4 copies (this rank's stored BF16 slices; one global scale a Lin — fused
   // parts quantized together; the K split from the shape)
   if (patch::on(patch::mtp_w4) || P.c.t_all) {
@@ -343,13 +351,13 @@ void Mtp::upload(const Weights& W) {
       b += size_t(L.npad) * k / 2 + size_t(L.npad) * k / 16;
       return L;
     };
-    P.l4 = nv({"mtp_linear.weight"}, kH, kH);
+    P.l4 = nv({"mtp_linear.weight"}, kH, P.LK);
     P.kv4 = nv({a + "wk.weight", a + "wv.weight"}, 2 * kDsaDim, kH);
     P.q4 = nv({a + "wq.weight"}, kQ, kH);
     P.iq4 = nv({i + "wq_b.weight"}, kIq, kH);
     P.wo4 = nv({a + "wo.weight"}, kH, kQ);
-    P.s14 = nv({kP + "shared_experts.w1.weight"}, kSh, kH);
-    P.s24 = nv({kP + "shared_experts.w2.weight"}, kH, kSh);
+    P.s14 = nv({kP + "shared_experts.w1.weight"}, P.SH, kH);
+    P.s24 = nv({kP + "shared_experts.w2.weight"}, kH, P.SH);
     P.dn4 = nv({kP + "routed_expert_down_proj.weight"}, kMoeLatent, kH);
     P.up4 = nv({kP + "routed_expert_up_proj.weight"}, kH, kMoeLatent);
   }
@@ -403,10 +411,16 @@ void Mtp::Impl::front(int M, int kind) {
   mtp_embed(sh.embed, sh.vocab_off, sh.vocab_rows, at<int>(I_IDS), at<const bf16*>(I_EP), M, kH, E, s);
   ar(E, size_t(M) * kH);
   MTP_CHK(s, "mtp.embed");
-  if (R == 0) dsk::rms_rows(E, kH, M, kH, norm_e, kEps, X, kH, s);
-  else mtp_rms_ptr(at<const bf16*>(I_HP), M, kH, norm_h, kEps, X, kH, s);
+  if (c.tp == 1) {  // X = [rms(e) ‖ rms(h)] [M][6144]: mtp_linear's whole input
+    dsk::rms_rows(E, kH, M, kH, norm_e, kEps, X, 2 * kH, s);
+    mtp_rms_ptr(at<const bf16*>(I_HP), M, kH, norm_h, kEps, X + kH, 2 * kH, s);
+  } else if (R == 0) {
+    dsk::rms_rows(E, kH, M, kH, norm_e, kEps, X, kH, s);
+  } else {
+    mtp_rms_ptr(at<const bf16*>(I_HP), M, kH, norm_h, kEps, X, kH, s);
+  }
   if (w4) lin4(l4, X, U, M);
-  else gemm(kind, GemmOut{&lin, U, kH}, GemmAct{X, kH}, M, ws, s);
+  else gemm(kind, GemmOut{&lin, U, kH}, GemmAct{X, LK}, M, ws, s);
   ar(U, size_t(M) * kH);
   MTP_CHK(s, "mtp.u");
   dsk::rms_rows(U, kH, M, kH, attn_norm, kEps, A, kH, s);
@@ -421,13 +435,16 @@ void Mtp::Impl::front(int M, int kind) {
 void Mtp::Impl::head_step(int k, int B) {
   cudaStream_t s = st();
   const bf16* g = step(G, k);
-  if (head == kMtpHeadNvfp4 && lmq.w) lin_forward_f32(lmq, g, LH, B, s);
-  else lin_forward_f32(*sh.head, g, LH, B, s);
-  MTP_CHK(s, "mtp.head");
   float* lf = LF + size_t(k) * S * V;
-  const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
-  sh.comm->gather_rows(&pc, 1, B, s, false);
-  MTP_CHK(s, "mtp.logits_ag");
+  float* lh = c.tp == 1 ? lf : LH;  // (tp 1: the whole vocabulary — the logit rows themselves)
+  if (head == kMtpHeadNvfp4 && lmq.w) lin_forward_f32(lmq, g, lh, B, s);
+  else lin_forward_f32(*sh.head, g, lh, B, s);
+  MTP_CHK(s, "mtp.head");
+  if (c.tp > 1) {
+    const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
+    sh.comm->gather_rows(&pc, 1, B, s, false);
+    MTP_CHK(s, "mtp.logits_ag");
+  }
   sample_rows(lf, B, V, at<float>(I_TEMP), at<int>(I_TOPK), at<float>(I_TOPP), at<float>(I_MINP), at<uint64_t>(I_SEED),
               at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, PRB + size_t(k) * S, s);
   if (gconf) greedy_conf_rows(lf, B, V, at<float>(I_TEMP), TOK + size_t(k) * S, PRB + size_t(k) * S, s);
@@ -448,21 +465,30 @@ void Mtp::Impl::layer(int k, int B, bool sel, int bucket) {
   const DsaSeq* sq = at<DsaSeq>(I_SEQ) + size_t(k) * S;
   if (sel) {
     idx_select(Q8, WQ, sq, B, B, bucket, false, keys, CAND, idx_ws, idx_wsb, s);
-    const AgPiece pc{CAND, C2, (long long)kDsaTop * 8, (long long)kDsaTop * 8, 0, (long long)B * kDsaTop * 8,
-                     kDsaTop * 8};
-    sh.comm->gather_rows(&pc, 1, B, s, false);
+    if (c.tp > 1) {
+      const AgPiece pc{CAND, C2, (long long)kDsaTop * 8, (long long)kDsaTop * 8, 0, (long long)B * kDsaTop * 8,
+                       kDsaTop * 8};
+      sh.comm->gather_rows(&pc, 1, B, s, false);
+    }
   }
-  idx_merge(C2, c.tp, sq, B, B, IDX, CNT, s);  // (no selection: every row dense — the lists are not read)
+  // (no selection: every row dense — the lists are not read; tp 1: the one list is CAND)
+  idx_merge(c.tp == 1 ? CAND : C2, c.tp, sq, B, B, IDX, CNT, s);
   MTP_CHK(s, "mtp.select");
-  DsaOut out;
-  out.part = PART, out.part_bf16 = false, out.ldp = kQ, out.lse = LSE, out.ldl = kDsaHeads;
-  dsa_attn(Q, kQ, IDX, CNT, at<int>(I_LSLOT), B, kv, out, dsa_ws, false, s);
-  {  // the two ranks' partials (fp32, all 16 heads): rank r's at PX row + r · 4096, LX row + r · 16
-    const AgPiece x[2] = {AgPiece{PART, PX, (long long)kQ * 4, (long long)kQ * 8, 0, (long long)kQ * 4, kQ * 4},
-                          AgPiece{LSE, LX, kDsaHeads * 4, kDsaHeads * 8, 0, kDsaHeads * 4, kDsaHeads * 4}};
-    sh.comm->gather_rows(x, 2, B, s, false);
+  if (c.tp == 1) {  // every token here: o itself (dsa_attn nrank 1)
+    DsaOut out;
+    out.o = O, out.ldo = kQ;
+    dsa_attn(Q, kQ, IDX, CNT, at<int>(I_LSLOT), B, kv, out, dsa_ws, false, s);
+  } else {
+    DsaOut out;
+    out.part = PART, out.part_bf16 = false, out.ldp = kQ, out.lse = LSE, out.ldl = kDsaHeads;
+    dsa_attn(Q, kQ, IDX, CNT, at<int>(I_LSLOT), B, kv, out, dsa_ws, false, s);
+    {  // the two ranks' partials (fp32, all 16 heads): rank r's at PX row + r · 4096, LX row + r · 16
+      const AgPiece x[2] = {AgPiece{PART, PX, (long long)kQ * 4, (long long)kQ * 8, 0, (long long)kQ * 4, kQ * 4},
+                            AgPiece{LSE, LX, kDsaHeads * 4, kDsaHeads * 8, 0, kDsaHeads * 4, kDsaHeads * 4}};
+      sh.comm->gather_rows(x, 2, B, s, false);
+    }
+    dsa_merge(PX, LX, PX + kQ, LX + kDsaHeads, 2 * kQ, 2 * kDsaHeads, false, B, 0, kDsaHeads, O, kQ, s);
   }
-  dsa_merge(PX, LX, PX + kQ, LX + kDsaHeads, 2 * kQ, 2 * kDsaHeads, false, B, 0, kDsaHeads, O, kQ, s);
   MTP_CHK(s, "mtp.attn");
   bf16* att = step(ATT, k);
   bf16* r = step(RR, k);
@@ -479,11 +505,11 @@ void Mtp::Impl::layer(int k, int B, bool sel, int bucket) {
   moe_experts(ex, msc, Z, kMoeLatent, IDS, WT, B, MB, kMoeLatent, s);
   if (w4) {
     lin_forward(s14, NF, SH1, B, s);
-    mtp_relu2(SH1, long(B) * kSh, gemm_model().relu2_c, s);
+    mtp_relu2(SH1, long(B) * SH, gemm_model().relu2_c, s);
     lin_forward(s24, SH1, shp, B, s);
   } else {
-    gemm(kGemmDec, GemmOut{&sh1, SH1, kSh, kEpiRelu2}, GemmAct{NF, kH}, B, ws, s);
-    gemm(kGemmDec, GemmOut{&sh2, shp, kH}, GemmAct{SH1, kSh}, B, ws, s);
+    gemm(kGemmDec, GemmOut{&sh1, SH1, SH, kEpiRelu2}, GemmAct{NF, kH}, B, ws, s);
+    gemm(kGemmDec, GemmOut{&sh2, shp, kH}, GemmAct{SH1, SH}, B, ws, s);
   }
   MTP_CHK(s, "mtp.moe");
   ar(MB, size_t(B) * kMb);  // (elementwise: one call over both parts)
@@ -509,11 +535,17 @@ void Mtp::Impl::chain_step(int k, int B, bool sel, int bucket) {
   mtp_embed(sh.embed, sh.vocab_off, sh.vocab_rows, TOK + size_t(k - 1) * S, nullptr, B, kH, E, s);
   ar(E, size_t(B) * kH);
   MTP_CHK(s, "mtp.c_embed");
-  if (R == 0) dsk::rms_rows(E, kH, B, kH, norm_e, kEps, X, kH, s);
-  else dsk::rms_rows(step(G, k - 1), kH, B, kH, norm_h, kEps, X, kH, s);
+  if (c.tp == 1) {  // X = [rms(e) ‖ rms(g_{k−1})] [B][6144]
+    dsk::rms_rows(E, kH, B, kH, norm_e, kEps, X, 2 * kH, s);
+    dsk::rms_rows(step(G, k - 1), kH, B, kH, norm_h, kEps, X + kH, 2 * kH, s);
+  } else if (R == 0) {
+    dsk::rms_rows(E, kH, B, kH, norm_e, kEps, X, kH, s);
+  } else {
+    dsk::rms_rows(step(G, k - 1), kH, B, kH, norm_h, kEps, X, kH, s);
+  }
   bf16* u = step(UC, k);
   if (w4) lin_forward(l4, X, u, B, s);
-  else gemm(kGemmDec, GemmOut{&lin, u, kH}, GemmAct{X, kH}, B, ws, s);
+  else gemm(kGemmDec, GemmOut{&lin, u, kH}, GemmAct{X, LK}, B, ws, s);
   ar(u, size_t(B) * kH);
   dsk::rms_rows(u, kH, B, kH, attn_norm, kEps, AL, kH, s);
   const int* cpos = at<int>(I_CPOS) + size_t(k) * S;

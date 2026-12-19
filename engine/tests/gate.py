@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""gate.py — the correctness gate of Mistral 5 Nano: the engine (TP2, both ranks) against the reference forward
-(tools/ref/m5n_ref.py: the fork's arithmetic @ 16916ca8 in torch, TP2 rounding emulated — its dumps <ref>/<name>.safetensors,
-.gen.safetensors, .draft.safetensors, prompts.json from tools/ref/prompts.py). Run through tools/tp2.sh (it appends
---rank and --head-ip):
+"""gate.py — the correctness gate of Mistral 5 Nano: the engine (TP2, both ranks — or one GPU at world 1) against the
+reference forward (tools/ref/m5n_ref.py: the fork's arithmetic @ 16916ca8 in torch, TP2 rounding emulated — --tp 1 for
+the world-1 engine; its dumps <ref>/<name>.safetensors, .gen.safetensors, .draft.safetensors, prompts.json from
+tools/ref/prompts.py). Run through tools/tp2.sh (it appends --rank and --head-ip):
   tools/tp2.sh gate python3 /work/src/engine/tests/gate.py --ref /work/ref/<dir> [--names short,doc_long] [--pf both]
+World 1 (one GPU): M5N_WORLD=1 (ext.run_world) and --rank 0, no --head-ip — the ref dir from m5n_ref.py --tp 1; with
+--table left at its default the table is made for world 1 (ext.rank_table: tools/tensor_table.py --world 1):
+  M5N_WORLD=1 python3 /work/src/engine/tests/gate.py --rank 0 --ref /work/ref/<dir-tp1>
 Step kinds as the server's (core/step_kind.h): every prompt step a prefill step, every decode step a decode step. Per
 prompt:
   A. the prompt as prefill: one step (≤ 4096 tokens) or chunks of --chunk, taps at the dump's rows (pos_sel): per block
@@ -49,9 +52,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--ref", required=True)
 ap.add_argument("--names", default="short,ko_short,doc_long")
 ap.add_argument("--model", default="/models")
-ap.add_argument("--table", default="/work/cache/table.tsv")
+TABLE = "/work/cache/table.tsv"
+ap.add_argument("--table", default=TABLE, help="world ≠ 2, left at this default: this rank's table (ext.rank_table)")
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--head-ip", required=True)
+ap.add_argument("--head-ip", default="", help="the head's address (world 2; world 1 has no bootstrap)")
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--pf", choices=["both", "off", "on", "as-is"], default="both")
 ap.add_argument("--chunk", type=int, default=8192, help="A: prefill rows a step for prompts over 4096 tokens")
@@ -61,6 +65,11 @@ ap.add_argument("--only-d", action="store_true", help="D alone (the passes A, B,
 ap.add_argument("--gen", type=int, default=16, help="G: greedy tokens after the first (the reference's --decode; every "
                 "rank decodes them — a rank without the dumps too, so the ranks' steps stay paired)")
 a = ap.parse_args()
+WORLD, LINKS = ext.run_world()  # (M5N_WORLD=1: one GPU; else the pair)
+if WORLD not in (1, 2) or (WORLD == 2 and not a.head_ip):
+    raise SystemExit(f"[gate] world {WORLD}: 2 needs --head-ip (tools/tp2.sh), 1 runs alone (M5N_WORLD=1)")
+if WORLD != 2 and a.table == TABLE:
+    a.table = ext.rank_table(a.model, a.rank, WORLD, "gate")
 R0 = a.rank == 0
 PF = pf_rule.names()
 ONE = 4096
@@ -116,14 +125,15 @@ E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldfl
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s · compares: {CMP}")
 import model as M  # noqa: E402  # (server/model.py)
 DRAFT = bool(M.DRAFTS) and not a.no_draft
-E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, 2, ctx, max_rows, LR, draft=DRAFT))
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, 2, ctx, max_rows, LR, draft=DRAFT, world=WORLD,
+                    links=LINKS))
 ext.after_init(E, M, draft=DRAFT)
 start = {n: E.patch_on(n) for n in PF}
 PASSES = ([("asis", None)] if not PF else
           {"both": [("off", False), ("on", True)], "off": [("off", False)], "on": [("on", True)],
            "as-is": [("asis", None)]}[a.pf])
-say(f"[gate] ctx {ctx} · max rows {max_rows} · logit rows {LR} · prefill-rule patches {start or 'none'} · passes "
-    f"{[p for p, _ in PASSES]}")
+say(f"[gate] world {WORLD} · ctx {ctx} · max rows {max_rows} · logit rows {LR} · prefill-rule patches "
+    f"{start or 'none'} · passes {[p for p, _ in PASSES]}")
 
 
 def set_pf(on):

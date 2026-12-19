@@ -17,6 +17,10 @@
 // MoE (P4670 moe_join): the experts' latent partial is written beside the shared w2's partial (SF [rows][3840]) and both
 // are all-reduced in one call after the shared expert; the latent norm and up run after it (the table's order holds
 // for both: the base all-reduces the experts' RP on its own and the shared SF [rows][3072] after it).
+// World 1 (one GPU: model.h): the same table with no collectives (every op's PColl dropped: a partial is the sum, a
+// gather this rank's rows) and the DSA's tail of one rank — dsa.sel (the list) → dsa.merge (idx_merge of that one list)
+// → dsa.attn writing o (nrank 1) → dsa.wo; no dsa.win, no dsa.omerge. GDP at 24 heads, the FFNs at their whole hidden,
+// embed / head over the whole vocabulary (the head's logits straight into LOG).
 #include <cstring>
 
 #include "core/log.h"
@@ -60,13 +64,19 @@ void Engine::build_program() {
   b.bS = p.buf("S", b.S, kStreams * H * 2), b.bE = p.buf("E", b.E, H * 2), b.bA = p.buf("A", b.A, H * 2);
   b.bAQ = p.buf("AQ", b.AQ, H), b.bAQS = p.buf("AQS", b.AQS, kAqs), b.bC = p.buf("C", b.C, H * 2);
   b.bFQ = p.buf("FQ", b.FQ, H), b.bFQS = p.buf("FQS", b.FQS, kAqs);
-  b.bU = p.buf("U", b.U, H * 2), b.bY = p.buf("Y", b.Y, kGdpN * 2), b.bCORE = p.buf("CORE", b.CORE, kGdpCore * 2);
+  const bool solo = c_.world == 1;  // (one GPU: no collectives, the DSA of one rank — the head comment)
+  b.bU = p.buf("U", b.U, H * 2), b.bY = p.buf("Y", b.Y, g_n_ * 2), b.bCORE = p.buf("CORE", b.CORE, g_core_ * 2);
   b.bQKV = p.buf("QKV", b.QKV, kQkvN * 2), b.bQN = p.buf("QN", b.QN, H * 2), b.bIQ = p.buf("IQ", b.IQ, 512 * 2);
   b.bKW = p.buf("KW", b.KW, 132 * 2), b.bQ8 = p.buf("Q8", b.Q8, 512), b.bWQ = p.buf("WQ", b.WQ, 16);
-  b.bCAND = p.buf("CAND", b.CAND, kDsaLd * 8), b.bCAND2 = p.buf("CAND2", b.CAND2, 2 * kDsaLd * 8);
-  b.bIDX = p.buf("IDX", b.IDX, kDsaLd * 4 + 4), b.bPART = p.buf("PART", b.PART, 4096 * 4 + 64);
-  b.bPART2 = p.buf("PART2", b.PART2, 2 * (4096 * 4 + 64)), b.bO = p.buf("O", b.O, 4096 * 2);
-  b.bH1 = p.buf("H1", b.H1, 6144 * 2), b.bF = p.buf("F", b.F, H * 2), b.bRL = p.buf("RL", b.RL, 512 * 4);
+  if (!solo) {
+    b.bCAND = p.buf("CAND", b.CAND, kDsaLd * 8), b.bCAND2 = p.buf("CAND2", b.CAND2, 2 * kDsaLd * 8);
+    b.bIDX = p.buf("IDX", b.IDX, kDsaLd * 4 + 4), b.bPART = p.buf("PART", b.PART, 4096 * 4 + 64);
+    b.bPART2 = p.buf("PART2", b.PART2, 2 * (4096 * 4 + 64)), b.bO = p.buf("O", b.O, 4096 * 2);
+  } else {  // (world 1: no other rank's lists, no partials — not made)
+    b.bCAND = p.buf("CAND", b.CAND, kDsaLd * 8), b.bIDX = p.buf("IDX", b.IDX, kDsaLd * 4 + 4);
+    b.bO = p.buf("O", b.O, 4096 * 2), b.bCAND2 = b.bPART = b.bPART2 = -1;
+  }
+  b.bH1 = p.buf("H1", b.H1, ffn_dense_ * 2), b.bF = p.buf("F", b.F, H * 2), b.bRL = p.buf("RL", b.RL, 512 * 4);
   b.bSF = p.buf("SF", b.SF, H * 2);  // (P4670: re-typed to kSfJoin · 2 bytes a row per step — model.cc run_step)
   b.bRID = p.buf("RID", b.RID, 40), b.bRW = p.buf("RW", b.RW, 40), b.bRWP = p.buf("RWP", b.RWP, kRwp);
   b.bZ = p.buf("Z", b.Z, 768 * 2);
@@ -188,7 +198,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         if (tapping(c)) tap("mix.in", c.layer, b.A, H * 2, {H}, 0, c.s);
-        lin_forward(BW(c.layer).g.in, R0(c, b.A, H), R0(c, b.Y, kGdpN), c.n, c.s);
+        lin_forward(BW(c.layer).g.in, R0(c, b.A, H), R0(c, b.Y, g_n_), c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].g.in, v); };
       v.push_back(o);
@@ -201,8 +211,8 @@ void Engine::build_program() {
         const SV q = sv(c);
         const BlockW& B = BW(c.layer);
         const int S = c_.slots;
-        const GdpIn in = gdp_in(R0(c, b.Y, kGdpN), kGdpN);
-        bf16* core = R0(c, b.CORE, kGdpCore);
+        const GdpIn in = gdp_in(R0(c, b.Y, g_n_), g_n_, g_heads_);  // (TP2: kGdpN, kGdpCore, 12 heads)
+        bf16* core = R0(c, b.CORE, g_core_);
         GdpState* const* st = d_gst_ + size_t(B.gi) * S;
         if (verify_) {
           GdpRec* const* rc = d_grec_ + size_t(B.gi) * S;
@@ -212,15 +222,15 @@ void Engine::build_program() {
           const int* ps = d_lss_ + 2 * kMaxLanes;
           if (a) gdp_forward(GdpKind::prefill, B.g.core, in, core, st, ps, 1, a, c.s);
           ci_copy(B.gi, c.s);
-          gdp_forward(GdpKind::prefill, B.g.core, gdp_in(b.Y + size_t(ci_row_) * kGdpN, kGdpN),
-                      b.CORE + size_t(ci_row_) * kGdpCore, st, ps + 2, 1, c.n - a, c.s);
+          gdp_forward(GdpKind::prefill, B.g.core, gdp_in(b.Y + size_t(ci_row_) * g_n_, g_n_, g_heads_),
+                      b.CORE + size_t(ci_row_) * g_core_, st, ps + 2, 1, c.n - a, c.s);
         } else {
           const bool t = tapping(c);
           gdp_forward(prefill_ ? GdpKind::prefill : GdpKind::dec, B.g.core, in, core, st, q.ss, q.B, c.n, c.s,
-                      t ? R0(c, b.GO, kGdpCore) : nullptr);
-          if (t) tap("gdp.o", c.layer, b.GO, kGdpCore * 2, {kGdpH, kGdpDV}, 0, c.s);
+                      t ? R0(c, b.GO, g_core_) : nullptr);
+          if (t) tap("gdp.o", c.layer, b.GO, g_core_ * 2, {g_heads_, kGdpDV}, 0, c.s);
         }
-        if (tapping(c)) tap("gdp.y", c.layer, b.CORE, kGdpCore * 2, {kGdpCore}, 0, c.s);
+        if (tapping(c)) tap("gdp.y", c.layer, b.CORE, g_core_ * 2, {g_core_}, 0, c.s);
       };
       v.push_back(o);
     }
@@ -228,7 +238,7 @@ void Engine::build_program() {
       POp o = op("gdp.wo", {b.bCORE}, {b.bU}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        lin_forward(BW(c.layer).g.wo, R0(c, b.CORE, kGdpCore), R0(c, b.U, H), c.n, c.s);
+        lin_forward(BW(c.layer).g.wo, R0(c, b.CORE, g_core_), R0(c, b.U, H), c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].g.wo, v); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bU;
@@ -303,6 +313,60 @@ void Engine::build_program() {
         idx_query(R0(c, b.IQ, 512), 512, R0(c, b.KW, 132) + 128, 132, c.n, R0(c, b.Q8, 512), R0(c, b.WQ, 4), c.s);
       };
       v.push_back(o);
+    }
+    auto dsa_wo = [&] {
+      POp o = op("dsa.wo", {b.bO}, {b.bU}, Rows::kRep);  // (every head on every rank: no all-reduce)
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        gemm(gk(), GemmOut{&BW(c.layer).d.wo, R0(c, b.U, H), H, kEpiBf16}, GemmAct{R0(c, b.O, 4096), 4096}, c.n, gws_,
+             c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(W_.blocks[L].d.wo, v); };
+      v.push_back(o);
+    };
+    if (solo) {  // world 1: every token here — the rank's list is the selection, its attention the output
+      {
+        // the top-2048 of every token → the list [rows][2048]
+        POp o = op("dsa.sel", {b.bQ8, b.bWQ, b.bKEYS}, {b.bCAND}, Rows::kHeads);
+        o.causal = true;
+        o.run = [=](const PCtx& c) {
+          Bufs& b = *b_;
+          const SV q = sv(c);
+          idx_select(R0(c, b.Q8, 512), R0(c, b.WQ, 4), q.dseq, q.B, c.n, q.maxpos, prefill_, keys_.at(BW(c.layer).di),
+                     R0(c, b.CAND, kDsaLd), idx_ws_, idx_ws_bytes_, c.s);
+        };
+        v.push_back(o);
+      }
+      {
+        // the one list → tokens ascending (−1 after the count), the count (dense rows: every token 0 … t)
+        POp o = op("dsa.merge", {b.bCAND}, {b.bIDX}, Rows::kHeads);
+        o.run = [=](const PCtx& c) {
+          Bufs& b = *b_;
+          const SV q = sv(c);
+          idx_merge(R0(c, b.CAND, kDsaLd), 1, q.dseq, q.B, c.n, R0(c, b.IDX, kDsaLd), b.CNT + c.r0, c.s);
+          if (tapping(c)) {
+            tap("idx.topk", c.layer, b.IDX, kDsaLd * 4, {kDsaLd}, 2, c.s);
+            tap("idx.nsel", c.layer, b.CNT, 4, {}, 2, c.s);
+          }
+        };
+        v.push_back(o);
+      }
+      {
+        // all 16 heads over the selected tokens → o (bf16, wo's input: dsa_attn nrank 1 — no partials)
+        POp o = op("dsa.attn", {b.bQKV, b.bIDX, b.bKV}, {b.bO}, Rows::kHeads);
+        o.causal = true;
+        o.run = [=](const PCtx& c) {
+          Bufs& b = *b_;
+          DsaOut out;
+          out.o = R0(c, b.O, 4096), out.ldo = 4096;
+          dsa_attn(R0(c, b.QKV, kQkvN), kQkvN, R0(c, b.IDX, kDsaLd), b.CNT + c.r0, d_rslot_ + c.r0, c.n,
+                   kv_.at(BW(c.layer).di), out, dsa_ws_, prefill_, c.s);
+          if (tapping(c)) tap("dsa.o", c.layer, b.O, 4096 * 2, {4096}, 0, c.s);
+        };
+        v.push_back(o);
+      }
+      dsa_wo();
+      return;
     }
     // P2971 dsa_thr (prefill lanes): the ranks agree on the threshold of the global top 2048 (two small exchanges in
     // the CAND2 rows: the fence records, then the windows) instead of gathering both lists; each rank's IDX row then
@@ -403,21 +467,13 @@ void Engine::build_program() {
       };
       v.push_back(o);
     }
-    {
-      POp o = op("dsa.wo", {b.bO}, {b.bU}, Rows::kRep);  // (every head on every rank: no all-reduce)
-      o.run = [=](const PCtx& c) {
-        Bufs& b = *b_;
-        gemm(gk(), GemmOut{&BW(c.layer).d.wo, R0(c, b.U, H), H, kEpiBf16}, GemmAct{R0(c, b.O, 4096), 4096}, c.n, gws_,
-             c.s);
-      };
-      o.weights = [this](int L, std::vector<L2Range>& v) { gw(W_.blocks[L].d.wo, v); };
-      v.push_back(o);
-    }
+    dsa_wo();
   };
 
-  // ---- FFN: w1 (MXFP8, the read's bytes; clamped ReLU² epilogue) → w2 → all-reduce (dense: 6144 a rank, shared: 2048)
+  // ---- FFN: w1 (MXFP8, the read's bytes; clamped ReLU² epilogue) → w2 → all-reduce (dense: 6144 a rank, shared: 2048;
+  // world 1: 12288 / 4096, no all-reduce)
   auto mlp_ops = [&](std::vector<POp>& v, bool shared) {
-    const int hid = shared ? 2048 : 6144;
+    const int hid = shared ? ffn_shared_ : ffn_dense_;
     {
       POp o = op(shared ? "sh.w1" : "dense.w1", {b.bFQ, b.bFQS}, {b.bH1}, Rows::kCols);
       o.run = [=](const PCtx& c) {
@@ -552,6 +608,11 @@ void Engine::build_program() {
       for (const auto& [n, g] : kSpOps)
         if (o.name == n) o.sp = true, o.sp_gate = g;
   };
+  // world 1: no collectives — a partial is the sum, a gather this rank's rows in place (the ops' own buffers)
+  auto solo_ops = [solo](std::vector<POp>& v) {
+    if (solo)
+      for (POp& o : v) o.coll = PColl{};
+  };
   auto make = [&](bool dsa, char ffn, bool last) {
     std::vector<POp> v;
     if (ffn == 'm') moe_route_ops(v);
@@ -562,6 +623,7 @@ void Engine::build_program() {
     else if (ffn == 'm') moe_ops(v);
     if (ffn) v.push_back(wr_ffn(ffn == 'm', last));
     mark_sp(v);
+    solo_ops(v);
     return v;
   };
   const int k_gd = p.kind("gdp_dense", make(false, 'd', false));
@@ -586,8 +648,10 @@ void Engine::build_program() {
       POp o = op("embed", {}, {b.bE}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        embed_half(W_.embed, c.rank * kVocabHalf, kVocabHalf, H, d_ids_ + c.r0, c.n, R0(c, b.E, H), c.s);
-        // vision: the given rows (image tokens) — the tower's on rank 0, zeros on rank 1 (no lanes in such a step)
+        // (this rank's vocabulary rows: TP2 the half at rank · 131,072; world 1 every one)
+        embed_half(W_.embed, c.rank * vocab_r_, vocab_r_, H, d_ids_ + c.r0, c.n, R0(c, b.E, H), c.s);
+        // vision: the given rows (image tokens) — the tower's on rank 0, zeros on rank 1 (no lanes in such a step;
+        // world 1: the tower's rows themselves — nothing to add)
         if (nv_) vis::put_rows(b.E, H, d_vrows_, nv_, vemb_, vemb_ == nullptr, c.s);
       };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bE;
@@ -605,9 +669,11 @@ void Engine::build_program() {
       pre.push_back(o);
     }
     mark_sp(pre);
+    solo_ops(pre);
     p.pre(std::move(pre));
   }
-  // ---- post: the head (lm_head over the logit rows, vocab half fp32 → all-gather)
+  // ---- post: the head (lm_head over the logit rows, vocab half fp32 → all-gather; world 1: the whole vocabulary
+  // straight into LOG)
   {
     std::vector<POp> post;
     POp o = op("head.lm", {b.bHN}, {b.bHEAD}, Rows::kWhole);
@@ -615,7 +681,7 @@ void Engine::build_program() {
       Bufs& b = *b_;
       if (R_ <= 0) return;
       gather_rows(b.HN, H * 2, d_lr_, R_, b.HR, H * 2, H * 2, c.s);
-      lin_forward_f32(W_.head, b.HR, b.LOGH, R_, c.s);
+      lin_forward_f32(W_.head, b.HR, solo ? b.LOG : b.LOGH, R_, c.s);
     };
     o.weights = [this](int, std::vector<L2Range>& v) { lw(W_.head, v); };
     o.coll.kind = PColl::kCustom, o.coll.reads = {b.bHEAD}, o.coll.writes = {b.bHEAD};
@@ -627,6 +693,7 @@ void Engine::build_program() {
       return pc.gather_rows(&pp, 1, R_, c.s, async);
     };
     post.push_back(o);
+    solo_ops(post);
     p.post(std::move(post));
   }
 }

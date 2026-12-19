@@ -1,10 +1,16 @@
-# serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
+# serve.local.toml — your machine or pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it
+# in. One machine (TP1): set paths.weights and start with ./start-tp1.sh — that is all; the worker lines are not read.
 # Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
 # hold every setting with its default and explanation; a value here wins over them (and M5N_<SECTION>_<KEY> or
 # --set wins over all).
 
 [cluster]
-# Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
+# One machine (TP1): ./start-tp1.sh (= ./start.sh at world 1), or world = 1 here with ./start.sh — the whole model on
+# this node, no worker, no cable, no ssh; worker and worker_addr below are then not read (weights_on "worker" is
+# refused). Default 2 (two machines, TP2).
+# world = 1
+# Required for two machines. How the head node reaches the worker by ssh (key login, no password): "user@host" or a
+# ~/.ssh/config name.
 worker = "user@192.0.2.12"
 # The worker's address on the direct CX7 cable. The interface, this node's address, the RDMA device, the GID index
 # and the second rail are read from the route to this address at every start.
@@ -20,8 +26,8 @@ worker_addr = ["10.0.0.2"]
 # weights_port = 29651
 
 [paths]
-# Required. The checkpoint's folder (mistralai/NemoChonk-Nano-95B-A7B-Preview, Mistral's layout), the same path on
-# both nodes (./start.sh download fills it).
+# Required. The checkpoint's folder (mistralai/NemoChonk-Nano-95B-A7B-Preview, Mistral's layout) — with two machines
+# the same path on both nodes (./start.sh download fills it).
 weights = "/home/user/models/NemoChonk-Nano-95B-A7B-Preview"
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
@@ -33,7 +39,7 @@ weights = "/home/user/models/NemoChonk-Nano-95B-A7B-Preview"
 # slots = 16                        # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
-# kv_pool_gib = 56                  # the shared KV pool, GiB a node (≈ 20M tokens; 0 = all the room)
+# kv_pool_gib = 56                  # the shared KV pool, GiB a node (two machines ≈ 20M tokens; 0 = all the room)
 # memory_free_gib = 12              # memory left free on each machine after the KV pool
 # memory_floor_gib = 3              # below this on a node new requests wait, then get HTTP 503
 # memory_hard_floor_gib = 2.0       # below this 503 at once and no new step graphs; also the start check after the pool

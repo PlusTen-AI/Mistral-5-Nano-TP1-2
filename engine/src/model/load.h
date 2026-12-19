@@ -16,6 +16,9 @@
 //   small tensors: norms bf16, router_biases fp32, the wide residual's scalars (Conn)
 // Vision: not here (model/vision.h Vision reads its own; the table places it on rank 0). Embedding: this rank's
 // vocabulary half, bf16 rows.
+// World 1 (tools/tensor_table.py --world 1: one GPU, every tensor whole): the same forms at the whole widths — GDP 24
+// heads (input 18,528 rows, wo 1,536 input columns: the whole sum), experts' hidden 4096, shared 4096, dense 12288,
+// embedding and lm_head every vocabulary row (262,144); the replicated tensors as at TP2.
 #pragma once
 #include <string>
 #include <vector>

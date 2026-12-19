@@ -15,6 +15,16 @@
 //   · memory (plan.md §7): step graphs at most graph_cap (LRU; none below the hard floor), the warm-up's graphs counted
 //     and the rest reserved by the post-load check; every workspace and slot state made at start; taps (tests) only
 //     beyond that.
+// Decided here for world 1 (one GPU, tp1 12-19; the same build — EngineCfg::world from cluster.world):
+//   · caches: the DSA KV rows and indexer keys unsplit (split 1: every 256-token page on the rank, contiguous a slot) —
+//     8 × (528 + 132) = 5,280 B a token (+ the drafter's 660: 5,940); the GDP state blobs at 24 heads (887,808 B a layer
+//     a slot: 27.1 MiB a slot) + records (89,184 B a row × 16: 43.6 MiB a slot), at start.
+//   · DSA: the rank's top-2048 list is the selection (idx_merge of one list: tokens ascending + count) and dsa_attn
+//     writes the 16 heads' o itself (nrank 1) — no partials, no lse, no merge; PART / PART2 / LSE / CAND2 not made.
+//   · the ops carry no collectives (layer.cc: every all-reduce / gather a sum or copy of one part); lm_head over the
+//     whole vocabulary straight into LOG (no LOGH, no gather); SP (P261) off — and with it the route's RWP copies.
+//   · the vision tower's call buffers in Y / H1 / CAND / QKV / O / IDX (free between steps) instead of the DSA merge
+//     buffers it borrows at TP2.
 #include "model/model.h"
 
 #include <algorithm>
@@ -52,40 +62,53 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.ndraft < 1 || c_.ndraft > kMtpDrafts)
     qlog::fail("model", "config: %d slots, ctx %ld, %d rows, %d logit rows, %d drafts", c_.slots, c_.ctx, c_.max_rows,
                c_.logit_rows, c_.ndraft);
+  if (c_.world != 1 && c_.world != 2) qlog::fail("model", "world %d (2: the pair, 1: one GPU)", c_.world);
+  const int W = c_.world;
+  {  // this rank's slices (TP2: kGdpH / kGdpN / kGdpCore, 6144, 2048, kVocabHalf — the members' defaults)
+    const GdpShape g = gdp_shape(kGdpHeads / W);
+    g_heads_ = g.h, g_n_ = g.n, g_core_ = g.core;
+    ffn_dense_ = kDenseHidden / W, ffn_shared_ = kSharedHidden / W, vocab_r_ = kVocab / W;
+  }
   c_.logit_rows = std::max(c_.logit_rows, c_.slots);
   const double mem0 = mem_available_gib(false);
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   qlog::info("model", "rank %d · patches: %s", c_.rank, patch::active().c_str());
-  w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
-  comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
+  w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank, W);
+  {  // (world 2: Comm(rank, head_ip, port)'s Topo — core/comm.cc topo2; world 1: no bootstrap, collectives pass through)
+    Topo t;
+    t.world = W, t.rank = c_.rank, t.head_ip = c_.head_ip, t.port = c_.port;
+    comm_ = std::make_unique<Comm>(t);
+  }
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
 
   // ---- workspaces (load time, whatever the patch state)
   const int MR = c_.max_rows;
-  gws_ = gemm_ws_alloc(MR, 6144, 6144);
-  msc_ = moe_scratch(MR);
+  gws_ = gemm_ws_alloc(MR, ffn_dense_, ffn_dense_);  // (the widest activation k: the dense w2's hidden)
+  msc_ = moe_scratch(MR, kMoeHidden / W);
   dsa_ws_ = dmalloc<uint8_t>(dsa_ws_bytes());
 
   // ---- caches
   if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
-  cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank);
-  k_kv_ = cache_->pos_kind("dsa_kv", kDsaRow, kDsaLayers, 1, kDsaPage, 2);
+  cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank, W);
+  // (split W: TP2 the pages alternate between the ranks; world 1 every page here)
+  k_kv_ = cache_->pos_kind("dsa_kv", kDsaRow, kDsaLayers, 1, kDsaPage, W);
   // keys: one row = a 64-token block (64 × 128 e4m3 in MMA order + 64 fp32 scales), 4 rows a 256-token page
-  k_keys_ = cache_->pos_kind("dsa_keys", size_t(64) * kIdxKeyRow, kDsaLayers, 64, kDsaPage / 64, 2);
-  k_gdp_ = cache_->state_kind("gdp", gdp_state_bytes(), kGdpLayers, 0, gdp_rec_row_bytes(), kGdpRecRows);
+  k_keys_ = cache_->pos_kind("dsa_keys", size_t(64) * kIdxKeyRow, kDsaLayers, 64, kDsaPage / 64, W);
+  k_gdp_ = cache_->state_kind("gdp", gdp_state_bytes(g_heads_), kGdpLayers, 0, gdp_rec_row_bytes(g_heads_),
+                              kGdpRecRows);
   {  // the indexer's select workspace: at least one row at the context, else what idx_ws_mib allows (it runs passes)
-    const size_t one = idx_ws_bytes(1, int(c_.ctx + kSlack), 2, true);
-    idx_ws_bytes_ = std::max(one, std::min(idx_ws_bytes(MR, int(c_.ctx + kSlack), 2, true), c_.idx_ws_mib << 20));
+    const size_t one = idx_ws_bytes(1, int(c_.ctx + kSlack), W, true);
+    idx_ws_bytes_ = std::max(one, std::min(idx_ws_bytes(MR, int(c_.ctx + kSlack), W, true), c_.idx_ws_mib << 20));
     k_idxws_ = cache_->workspace("idx_select", idx_ws_bytes_, 1, 1);
   }
 #if M5N_MTP
   if (c_.mtp) {  // the drafter: its caches with the target's (model/mtp.h, the mtp stream; GLM-5.3-Flash's frame)
     MtpCfg mc;
-    mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.slack = kSlack, mc.ndraft = c_.ndraft;
+    mc.rank = c_.rank, mc.tp = W, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.slack = kSlack, mc.ndraft = c_.ndraft;
     MtpShared sh;
-    sh.embed = W_.embed, sh.vocab_off = c_.rank * kVocabHalf, sh.vocab_rows = kVocabHalf, sh.vocab = kVocab;
+    sh.embed = W_.embed, sh.vocab_off = c_.rank * vocab_r_, sh.vocab_rows = vocab_r_, sh.vocab = kVocab;
     sh.head = &W_.head, sh.comm = pc_.get(), sh.s = s_;
     mtp_ = new Mtp(mc, sh);
     mtp_->declare(*cache_);
@@ -95,9 +118,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 #endif
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on both ranks;
                 // kv_pool_init sizes it by the free memory (the server)
-    const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);
+    const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);  // (one value a rank)
     size_t want = cache_->need(c_.ctx) * c_.slots + 16;
-    if (double(want) * 2 / 1024 > double(std::min(f[0], f[1])) - 20.0)
+    if (double(want) * 2 / 1024 > *std::min_element(f.begin(), f.end()) - 20.0)
       want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
     if (!pool_->resize(want)) qlog::fail("kv pool", "%zu chunks", want);
   }
@@ -112,16 +135,16 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     // contiguous a slot, the slot stride a whole number of pages)
     const long p_own = long(kDsaPage) * c_.rank;
     DsaKv& v = kv_[l];
-    v.kv = cache_->row_at(k_kv_, l, 0, p_own), v.rank = c_.rank, v.nrank = 2;
+    v.kv = cache_->row_at(k_kv_, l, 0, p_own), v.rank = c_.rank, v.nrank = W;
     DsaKeys& k = keys_[l];
-    k.keys = cache_->row_at(k_keys_, l, 0, p_own), k.rank = c_.rank, k.nrank = 2;
+    k.keys = cache_->row_at(k_keys_, l, 0, p_own), k.rank = c_.rank, k.nrank = W;
     if (c_.slots > 1) {
       const long long st = cache_->row_at(k_kv_, l, 1, p_own) - v.kv;
       const long long sk = cache_->row_at(k_keys_, l, 1, p_own) - k.keys;
       if (st % kDsaRow || sk % (64L * kIdxKeyRow)) qlog::fail("model", "DSA cache strides %lld / %lld", st, sk);
       v.slot_rows = long(st / kDsaRow), k.slot_blocks = long(sk / (64L * kIdxKeyRow));
     } else {
-      v.slot_rows = long((c_.ctx + kSlack) / 2 + 2 * kDsaPage), k.slot_blocks = v.slot_rows / 64;
+      v.slot_rows = long((c_.ctx + kSlack) / W + 2 * kDsaPage), k.slot_blocks = v.slot_rows / 64;
     }
   }
   hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
@@ -142,8 +165,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       const StateView v = cache_->state(k_gdp_, l);
       const RecView r = cache_->rec(k_gdp_, l);
       for (int s = 0; s < S; s++) {
-        st[size_t(l) * S + s] = gdp_state_at(v.page(s, 0));
-        rc[size_t(l) * S + s] = gdp_rec_at(r.at(s, 0));
+        st[size_t(l) * S + s] = gdp_state_at(v.page(s, 0), g_heads_);
+        rc[size_t(l) * S + s] = gdp_rec_at(r.at(s, 0), g_heads_);
       }
     }
     d_gst_tbl_ = dmalloc<GdpState>(st.size()), d_grec_tbl_ = dmalloc<GdpRec>(rc.size());
@@ -158,9 +181,15 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     Bufs& b = *b_;
     Vision::Init vi;
     vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
-    vi.donors = {{b.PART2, size_t(MR) * 2 * 4096 * 4}, {b.CAND2, size_t(MR) * 2 * kDsaLd * sizeof(DsaCand)},
-                 {b.PART, size_t(MR) * 4096 * 4}, {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)},
-                 {b.IDX, size_t(MR) * kDsaLd * 4}};
+    if (W == 2)
+      vi.donors = {{b.PART2, size_t(MR) * 2 * 4096 * 4}, {b.CAND2, size_t(MR) * 2 * kDsaLd * sizeof(DsaCand)},
+                   {b.PART, size_t(MR) * 4096 * 4}, {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)},
+                   {b.IDX, size_t(MR) * kDsaLd * 4}};
+    else  // world 1: no DSA merge buffers — other step activations, free between steps too (nothing reads them after
+          // a step: the drafter reads HN / E)
+      vi.donors = {{b.Y, size_t(MR) * g_n_ * 2}, {b.H1, size_t(MR) * ffn_dense_ * 2},
+                   {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)}, {b.QKV, size_t(MR) * (4096 + 512) * 2},
+                   {b.O, size_t(MR) * 4096 * 2}, {b.IDX, size_t(MR) * kDsaLd * 4}};
     vis_ = std::make_unique<Vision>(vi);
   }
 #if M5N_MTP
@@ -222,14 +251,20 @@ void Engine::alloc_buffers() {
   };
   mk(b.S, MR * kStreams * H), mk(b.E, MR * H), mk(b.A, MR * H), mk(b.AQ, MR * H), mk(b.AQS, MR * A);
   mk(b.C, MR * H), mk(b.FQ, MR * H), mk(b.FQS, MR * A), mk(b.U, MR * H);
-  mk(b.Y, MR * kGdpN), mk(b.CORE, MR * kGdpCore);
+  mk(b.Y, MR * g_n_), mk(b.CORE, MR * g_core_);  // (TP2: kGdpN, kGdpCore)
   mk(b.QKV, MR * (4096 + 512)), mk(b.QN, MR * H), mk(b.IQ, MR * 512), mk(b.KW, MR * 132), mk(b.Q8, MR * 512);
-  mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.CAND2, MR * 2 * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR);
-  mk(b.PART, MR * 4096), mk(b.LSE, MR * 16), mk(b.PART2, MR * 2 * 4096), mk(b.LSE2, MR * 2 * 16), mk(b.O, MR * 4096);
-  mk(b.H1, MR * 6144), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK);
-  mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
+  if (c_.world == 2) {
+    mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.CAND2, MR * 2 * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR);
+    mk(b.PART, MR * 4096), mk(b.LSE, MR * 16), mk(b.PART2, MR * 2 * 4096), mk(b.LSE2, MR * 2 * 16), mk(b.O, MR * 4096);
+  } else {  // world 1: the list is the selection, the attention writes O (no partials, lse, nor the other rank's list)
+    mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR), mk(b.O, MR * 4096);
+  }
+  mk(b.H1, MR * ffn_dense_), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts);  // (TP2: 6144)
+  mk(b.RID, MR * kMoeTopK), mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
   mk(b.Z, MR * kMoeLatent), mk(b.RP, MR * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
-  mk(b.HN, MR * H), mk(b.HR, LR * H), mk(b.LOGH, LR * kVocabHalf), mk(b.LOG, LR * kVocab);
+  mk(b.HN, MR * H), mk(b.HR, LR * H);
+  if (c_.world == 2) mk(b.LOGH, LR * kVocabHalf);  // (world 1: the head writes LOG itself)
+  mk(b.LOG, LR * kVocab);
   HN_ = b.HN, LOG_ = b.LOG;
   // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
   const size_t S = c_.slots, D = kDecMaxRows;
@@ -368,9 +403,11 @@ void Engine::run_step() {
       // wres boundaries' own halves already ran that way — Lanes::part) — Qwen3.8 / ERNIE's form, the same calls per
       // row: the same bits. Before, every odd fill ran without SP (C–D 12-18, the server's cold prompts: a first fill of
       // 7,467 / 7,469 rows 1,072–1,079 ms against 7,456–7,472 even rows 986–998; 7,167 1,032 against 7,168 948–955)
-      lanes_.odd_last = patch::on(patch::pf_sp) && M % 2 && M < c_.max_rows;
+      // (world 1: no SP — P261 is the pair's; core/program needs world ≥ 2 for it too)
+      const bool sp = patch::on(patch::pf_sp) && c_.world > 1;
+      lanes_.odd_last = sp && M % 2 && M < c_.max_rows;
       if (lanes_.n() >= 2)  // (P261: the SP ops are layer.cc's kSpOps)
-        mode = kLanes, pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
+        mode = kLanes, pm.lanes = &lanes_, pm.sp = sp;
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
@@ -457,7 +494,7 @@ void Engine::flush_gdp(const std::vector<int>& slots) {
   CUDA_CHECK(cudaMemcpyAsync(d_fst_, st.data(), st.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_frec_, rc.data(), rc.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_fn_, n.data(), B * 4, cudaMemcpyHostToDevice, s_));
-  gdp_commit(d_fst_, d_frec_, d_fn_, kGdpLayers, B, s_);
+  gdp_commit(d_fst_, d_frec_, d_fn_, kGdpLayers, B, s_, g_heads_);
   CUDA_CHECK(cudaStreamSynchronize(s_));  // (the host vectors)
   cache_->rec_applied(k_gdp_, slots);
 }
@@ -658,7 +695,7 @@ bool Engine::ci_at(const PCtx& c) const {
 void Engine::ci_copy(int gl, cudaStream_t s) {
   uint8_t* dst = cache_->ckpt_state(ci_id_, k_gdp_, gl);
   if (!dst) qlog::fail("ckpt", "inside: buffer %d holds no GDP state of layer %d", ci_id_, gl);
-  CUDA_CHECK(cudaMemcpyAsync(dst, cache_->state(k_gdp_, gl).page(ci_slot_, 0), gdp_state_bytes(),
+  CUDA_CHECK(cudaMemcpyAsync(dst, cache_->state(k_gdp_, gl).page(ci_slot_, 0), gdp_state_bytes(g_heads_),
                              cudaMemcpyDeviceToDevice, s));
 }
 long Engine::ckpt_restore(int slot, int id) {
@@ -819,7 +856,7 @@ void Engine::set_taps(const std::vector<int>& rows) {
   tap_rows_ = rows;
   if (rows.empty()) return;
   Bufs& b = *b_;
-  if (!b.FY) b.FY = dmalloc<bf16>(size_t(c_.max_rows) * kHidden), b.GO = dmalloc<bf16>(size_t(c_.max_rows) * kGdpCore);
+  if (!b.FY) b.FY = dmalloc<bf16>(size_t(c_.max_rows) * kHidden), b.GO = dmalloc<bf16>(size_t(c_.max_rows) * g_core_);
   if (int(rows.size()) > tap_cap_) {
     if (d_tap_rows_) CUDA_CHECK(cudaFree(d_tap_rows_));
     tap_cap_ = std::max<int>(int(rows.size()), 256);
@@ -851,8 +888,9 @@ std::vector<Engine::TapOut> Engine::taps() {
     if (!t.fresh) continue;
     std::vector<long> sh{n};
     sh.insert(sh.end(), t.shape.begin(), t.shape.end());
-    const bool heads = name.size() > 6 && (name.compare(name.size() - 6, 6, ".gdp.o") == 0 ||
-                                           name.compare(name.size() - 6, 6, ".gdp.y") == 0);
+    // (world 1: the rank's taps hold all 24 heads — its own shape, no gather)
+    const bool heads = c_.world > 1 && name.size() > 6 && (name.compare(name.size() - 6, 6, ".gdp.o") == 0 ||
+                                                           name.compare(name.size() - 6, 6, ".gdp.y") == 0);
     if (heads) {  // this rank's 12 heads → both ranks' 24 (rank 0 heads 0–11): [n][768] each → [n][1536]
       const size_t piece = size_t(n) * t.row;
       if (tap_gather_cap_ < 2 * piece) {
