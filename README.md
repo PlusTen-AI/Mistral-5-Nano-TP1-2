@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -149,8 +149,9 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 `-Uncensored` (the folder `tools/ablit.py` makes; the start stops with that command when it is missing). `--set` still
 wins.
 
-API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
-`/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
+API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions` (with prompt log-probabilities:
+`echo` + `logprobs`, `prompt_logprobs`, N ≤ 20, not streamed), `/v1/models`, `/tokenize`, `/detokenize`, `/version`,
+`/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).
 
 ## Credits

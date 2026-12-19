@@ -216,6 +216,7 @@ Engine::~Engine() {
   mtp_ = nullptr;
 #endif
   vis_.reset();
+  lp_.reset();
   cache_.reset();
   pool_.reset();
   si_.destroy();
@@ -761,6 +762,7 @@ void Engine::warm() {
   const auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaDeviceSynchronize());
   const double m0 = mem_available_gib();
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, vocab_r_, c_.rank * vocab_r_);  // (prompt_lp's tile: before the pool)
   int steps = 0;
   double took[2] = {0, 0};  // MemAvailable the eager runs / the graph captures took
   const int vr = has_drafter() ? c_.ndraft + 1 : 0;
