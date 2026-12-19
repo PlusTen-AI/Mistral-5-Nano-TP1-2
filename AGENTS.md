@@ -186,6 +186,14 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart` (one machine: `./start-tp1.sh restart`). A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls m5n-plus` on each machine).
+- **Uncensored variant** (only if the person asks for it; README "Weights"): on each machine with the checkpoint,
+  `python3 tools/ablit.py <checkpoint folder>` (stdlib only, ~1 GB download, no copy of the 63 GB: hard links on the
+  same disk; it prints the new folder) → `paths.weights` = that folder in `serve.local.toml` → `./start.sh restart`
+  (one machine: `./start-tp1.sh restart`). Normal: the first start makes the tensor table of the new folder, then
+  the same ready line as before. `python3 tools/ablit.py --check <new folder>` checks the folder again. Or keep `paths.weights` on the original and
+  start with `./start.sh --ablit` (`./start-tp1.sh --ablit`; a llama-swap command line the same): it takes
+  `<checkpoint folder>-Uncensored`, normal `[ablit] on (--ablit) · paths.weights = …`. Tell the person that refusals
+  are removed and its use is their responsibility.
 - **Remove:** `./stop.sh`, then on each machine `docker rmi` the `m5n-plus` tags and delete the repo folder (its
   `.work/` holds the build, caches and logs). Ask before deleting the checkpoint.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),

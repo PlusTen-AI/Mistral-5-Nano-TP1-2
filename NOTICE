@@ -6,6 +6,10 @@ Licensed under the Apache License, Version 2.0 (LICENSE).
 Mistral 5 Ecosystem Open-Weight License (the checkpoint's LICENSE.md): no checkpoint file is copied into this
   repository; tekken.json is read from the checkpoint at run time (mistralai/NemoChonk-Nano-95B-A7B-Preview @ 734979ee).
 
+Mistral 5 Ecosystem Open-Weight License (the checkpoint's): the optional uncensored sidecar tools/ablit.py downloads
+  (Plus-Ten/Mistral-5-Nano-Uncensored-Sidecar) holds OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored @ 541ca7db's edited
+  tensors unchanged — a derivative of the checkpoint under its license; not in this repository.
+
 This product includes code ported from or written after:
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
     zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes

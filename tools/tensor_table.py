@@ -7,7 +7,12 @@ consolidated-0000N-of-00004.safetensors + params.json). Stdlib only.
                 tools/newmodel/fetch.py's form) instead of the shards; params.json and the index still from <checkpoint
                 dir> (a folder with those two files is enough: the table needs no tensor bytes)
 
-Reads every shard header and writes one row per tensor, sorted by (file, offset):
+The checkpoint's files: consolidated.safetensors.index.json's weight_map, as Mistral's and Hugging Face's loaders read
+it — each tensor from the file the index names and from no other: a sidecar shard the index re-points some keys to
+replaces them (tools/ablit.py's uncensored folder; their old copies in the shards stay unread), a *.safetensors the
+index never names is not read; a header tensor the index does not list, or an index entry no header holds, stops.
+
+Reads the shard headers and writes one row per tensor, sorted by (file, offset):
   name file offset nbytes dtype shape layer block part tp lin load
   offset  absolute byte offset of the data in `file` (8 + header_len + data_offsets[0])
   shape   dims joined by 'x', scalar '-'
@@ -219,44 +224,68 @@ def load_form(r):
 LOAD_ISZ = {"bf16": 2, "f32": 4, "f32<bf16": 4, "e4m3<bf16": 1, "ue8m0<f32": 1, "e2m1": 1, "ue8m0": 1}
 
 
-def headers(ckpt):
-    """[(file, header dict, data base)] of every shard (the checkpoint, or --headers' cache)"""
+def headers(ckpt, only=None):
+    """[(file, header dict, data base)] of the shards `only` names (None: every one) — the checkpoint, or --headers'
+    cache"""
     out = []
     if HEADERS:
         for hp in sorted(glob.glob(os.path.join(HEADERS, "*.safetensors.hdr.json"))):
             b = hp[:-len(".hdr.json")]
+            if only is not None and os.path.basename(b) not in only:
+                continue
             n = struct.unpack("<Q", open(b + ".len", "rb").read(8))[0]
             out.append((os.path.basename(b), json.load(open(hp)), 8 + n))
         return out
     for path in sorted(glob.glob(os.path.join(ckpt, "*.safetensors"))):
+        if only is not None and os.path.basename(path) not in only:
+            continue
         with open(path, "rb") as fh:
             n = struct.unpack("<Q", fh.read(8))[0]
             out.append((os.path.basename(path), json.loads(fh.read(n)), 8 + n))
     return out
 
 
+NOTE = ""  # build(): what the index re-pointed or left unread ("" for a plain checkpoint)
+
+
 def build(ckpt):
-    rows = []
-    for f, hdr, base in headers(ckpt):
+    global NOTE
+    idx = os.path.join(ckpt, "consolidated.safetensors.index.json")
+    if not os.path.exists(idx):
+        raise SystemExit(f"{idx}: missing")
+    wm = json.load(open(idx))["weight_map"]
+    named = set(wm.values())
+    hs = headers(ckpt, named)
+    gone = sorted(named - {f for f, _, _ in hs})
+    if gone:
+        raise SystemExit(f"index and shards differ: the index names {gone[0]}, not in the folder")
+    rows, over = [], defaultdict(int)
+    for f, hdr, base in hs:
         for k, v in hdr.items():
             if k == "__metadata__":
+                continue
+            if k not in wm:
+                raise SystemExit(f"index and shards differ: {f} holds {k}, not in the index")
+            if wm[k] != f:
+                over[wm[k]] += 1  # the index reads it from another file (a sidecar)
                 continue
             a, b = v["data_offsets"]
             rows.append(dict(name=k, file=f, offset=base + a, nbytes=b - a, dtype=v["dtype"], dims=v["shape"],
                              shape="x".join(map(str, v["shape"])) or "-"))
     if HEADERS:  # the shard sizes of the cache: every tensor inside its file
-        for f, _, _ in headers(ckpt):
+        for f, _, _ in hs:
             size = int(open(os.path.join(HEADERS, f + ".size")).read())
             if any(r["offset"] + r["nbytes"] > size for r in rows if r["file"] == f):
                 raise SystemExit(f"{f}: a tensor past the file's {size} bytes")
-    idx = os.path.join(ckpt, "consolidated.safetensors.index.json")
-    if not os.path.exists(idx):
-        raise SystemExit(f"{idx}: missing")
-    wm = json.load(open(idx))["weight_map"]
     have = {r["name"]: r["file"] for r in rows}
     miss = [k for k, f in wm.items() if have.get(k) != f]
     if miss or len(wm) != len(rows):
         raise SystemExit(f"index and shards differ: {len(wm)} vs {len(rows)} tensors, e.g. {miss[:1]}")
+    files = ([os.path.basename(p)[:-len(".hdr.json")] for p in glob.glob(os.path.join(HEADERS, "*.safetensors.hdr.json"))]
+             if HEADERS else [os.path.basename(p) for p in glob.glob(os.path.join(ckpt, "*.safetensors"))])
+    unread = sorted(f for f in files if f not in named)
+    NOTE = " · ".join([f"{n} tensors from {f} (their other copies unread)" for f, n in sorted(over.items())] +
+                      ([f"{len(unread)} file(s) not in the index unread ({unread[0]}…)"] if unread else []))
     names = [r["name"] for r in rows]
     if len(set(names)) != len(names):
         raise SystemExit("a tensor name appears in two files")
@@ -423,6 +452,8 @@ def main():
                 " · ".join(f"{k} {v[0] / 2**30:.2f}" + ("" if len(set(v)) == 1 else "/" + "/".join(
                     f"{x / 2**30:.2f}" for x in v[1:])) for k, v in sorted(D.items(), key=lambda x: -x[1][0]) if any(v)))
     print(f"[table] TP{WORLD} · {len(rows)} tensors ({nt} text tensors checked against params.json) → {out}")
+    if NOTE:
+        print(f"[table] index · {NOTE}")
     print(f"[table] stored, per rank {line(G)}")
     print(f"[table] as loaded, per rank {line(GL)}")
 

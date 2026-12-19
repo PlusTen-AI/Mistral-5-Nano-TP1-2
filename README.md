@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -91,6 +91,15 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
   default); `./start.sh download` fetches the checkpoint at its pinned commit onto each (one Spark: `./start-tp1.sh
   download`). Short of disk on the worker:
   `weights_on = "head"` keeps it on the head only and the worker reads its half over the cable while loading.
+- **Uncensored variant** (optional): OpenUncensored's refusal edit of this checkpoint (directional ablation of the
+  dense residual writers of blocks 8–35: 72 weights and 27 of their MXFP8 scales, as they published them in
+  [`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored)
+  @ `541ca7db`) in a 1.04 GB sidecar shard,
+  [`Plus-Ten/Mistral-5-Nano-Uncensored-Sidecar`](https://huggingface.co/Plus-Ten/Mistral-5-Nano-Uncensored-Sidecar).
+  `python3 tools/ablit.py <checkpoint folder>` makes `<checkpoint folder>-Uncensored` beside it — the original's files
+  as hard links, the sidecar downloaded (sha256 checked), the index pointing those 99 tensors at it; the original folder
+  is only read. Point `paths.weights` at the new folder (each node with the checkpoint). Refusals are removed: what you
+  generate and how you use it is your own responsibility.
 
 ## Performance
 
@@ -135,6 +144,10 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.kv_pool_gib` | `56` (TP1 `31`) | The shared KV pool, GiB a node (≈ 20M tokens; TP1 ≈ 5.6M; `0` = all the room) |
 | `decode.draft` | `true` | Speculative decoding with the MTP layer (`false`: plain decoding) |
+
+`./start.sh --ablit` (`./start-tp1.sh --ablit`) serves the [uncensored variant](#weights): `paths.weights` +
+`-Uncensored` (the folder `tools/ablit.py` makes; the start stops with that command when it is missing). `--set` still
+wins.
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
 `/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
