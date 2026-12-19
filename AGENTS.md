@@ -1,10 +1,10 @@
 # AGENTS.md — for an AI agent installing or running this server
 
-You are setting up Mistral's Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on two GB10 machines (DGX
-Spark) for a person. This page is the whole procedure: each step, the command, what a good result looks like, and when
+You are setting up Mistral's Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on one GB10 machine (DGX
+Spark; TP1) or two (TP2) for a person. This page is the whole procedure: each step, the command, what a good result looks like, and when
 to stop and ask. The README has the background.
 
-**Done means:** `./start.sh` ends with `[start] ready · … · http://<head>:8888/v1`, and a chat request to that URL
+**Done means:** `./start.sh` (one machine: `./start-tp1.sh`) ends with `[start] ready · … · http://<head>:8888/v1`, and a chat request to that URL
 returns text. Then tell the person the URL, the model name (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and the API
 key if one was set.
 
@@ -23,32 +23,35 @@ key if one was set.
 
 ## Ask the person first
 
-1. Which machine is the head (serves the API) and how it reaches the other one by ssh (`user@host` or a
-   `~/.ssh/config` name).
+1. **One machine or two.** One (TP1, `./start-tp1.sh`): the whole model on it, no cable, no ssh — skip step 2 and
+   every worker item below. Two (TP2): which machine is the head (serves the API) and how it reaches the other one by
+   ssh (`user@host` or a `~/.ssh/config` name).
 2. Whether the checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` (63.3 GB, Mistral's layout: `params.json`,
-   `tekken.json`, four `consolidated-*.safetensors` and their index) is already there, and at which path:
+   `tekken.json`, four `consolidated-*.safetensors` and their index) is already there, and at which path (one
+   machine: its folder there; two machines:)
    - on both machines, at the same path (the usual way: `cluster.weights_on = "both"`, the default), or
    - on the head only (`weights_on = "head"`: the worker reads its half over the cable while loading and keeps only
      the small files at the same path).
    If not: a folder with ~65 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
-3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool.
+3. Optional: a port other than 8888, an API key, fewer requests at once (16 on two machines, 8 on one) or a smaller
+   KV pool.
 
-## 1. Prerequisites (on the head; the worker's are checked by step 4)
+## 1. Prerequisites (on the head; with two machines the worker's are checked by step 4)
 
 ```sh
 nvidia-smi --query-gpu=name --format=csv,noheader     # NVIDIA GB10
 docker info --format '{{.ServerVersion}}'             # works without sudo
 command -v nvidia-ctk                                  # the NVIDIA Container Toolkit
 python3 -c 'import sys; print(sys.version)'            # 3.11 or newer (both machines)
-ssh -o BatchMode=yes <worker> true && echo ok          # key login, no password prompt
+ssh -o BatchMode=yes <worker> true && echo ok          # two machines only: key login, no password prompt
 ```
 
 Any failure here: stop and report it. These are host setup and belong to the person.
 
-## 2. The cable address of the worker
+## 2. The cable address of the worker (two machines only)
 
-The two machines must be joined by a ConnectX-7 cable with an IPv4 address on each end. On the **worker**, list the
+One machine: skip this step. The two machines must be joined by a ConnectX-7 cable with an IPv4 address on each end. On the **worker**, list the
 RDMA network interfaces and their addresses:
 
 ```sh
@@ -62,11 +65,22 @@ stop: addressing the cable is a host change for the person.
 ## 3. Clone and configure (on the head)
 
 ```sh
-git clone https://github.com/PlusTen-AI/Mistral-5-Nano-TP2.git && cd Mistral-5-Nano-TP2
+git clone https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2.git && cd Mistral-5-Nano-TP1-2
 cp serve.local.toml.example serve.local.toml
 ```
 
-Set the required values in `serve.local.toml`:
+Set the required values in `serve.local.toml`. **One machine (TP1):** only the checkpoint's folder — every command
+below then runs as `./start-tp1.sh` in place of `./start.sh` (`./stop.sh` stays one for both):
+
+```toml
+[paths]
+weights = "/data/models/NemoChonk-Nano-95B-A7B-Preview"   # the checkpoint's folder
+```
+
+`./start-tp1.sh` is `./start.sh` at `cluster.world = 1`, which does not read the worker settings, so a two-machine file
+serves TP1 as it is. (Or put `world = 1` under `[cluster]` in `serve.local.toml` and keep `./start.sh`.)
+
+**Two machines (TP2):**
 
 ```toml
 [cluster]
@@ -79,29 +93,34 @@ weights = "/data/models/NemoChonk-Nano-95B-A7B-Preview"   # the checkpoint's fol
 ```
 
 Checkpoint missing: look first, then download (`HF_TOKEN` is used if set). It fetches the checkpoint at its pinned
-commit into `paths.weights` on both machines (with `weights_on = "head"`: on the head, and the small files to the
-worker); what is already in place is kept.
+commit into `paths.weights` (two machines: on both; with `weights_on = "head"`: on the head, and the small files to
+the worker); what is already in place is kept.
 
 ```sh
 ./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
-./start.sh download             # into each machine's folder
+./start.sh download             # into each machine's folder (one machine: ./start-tp1.sh download)
 ```
 
-A rerun resumes. It ends with `[download] checkpoint on both nodes · 4 shards · 59 GiB` (with `weights_on = "head"`:
-`checkpoint on <head> · its small files on <worker>`).
+A rerun resumes. It ends with `[download] checkpoint on both nodes · 4 shards · 59 GiB` (one machine: on this node;
+with `weights_on = "head"`: `checkpoint on <head> · its small files on <worker>`).
 
 ## 4. Check
 
 ```sh
-./start.sh check
+./start.sh check        # one machine: ./start-tp1.sh check
 ```
 
-One line per item, ending in `[check] ready to start`. What a red or yellow line means:
+One line per item, ending in `[check] ready to start`. **One machine:** `settings · world 1 · one node · …`, then
+`ssh · world 1: skip (no worker)` and `link · world 1: skip (no CX7 link, no MTU ping)` — green and normal: there is
+no worker to reach and no cable to probe, so nothing is checked there; the docker, image, GPU and ports lines name
+this machine only (ports: the HTTP port), and `weights` ends `on this node (world 1)`. Worker settings left in the
+file show as `(cluster.worker, worker_addr not used)` on the settings line, also normal. What a red or yellow line
+means:
 
 | Line | Fix |
 | --- | --- |
-| `settings` | `worker` or `weights` not set in `serve.local.toml`, or `weights_on` not `both` / `head` / `worker` |
-| `model` | `cluster.world` is not 2: remove `world` / `nodes` from `serve.local.toml` |
+| `settings` | `weights` not set in `serve.local.toml` (two machines: also `worker`), or `weights_on` not `both` / `head` / `worker` (one machine: not `worker`) |
+| `model` | `cluster.world` is not 1 or 2: remove `nodes` / set `world` to 1 or 2 in `serve.local.toml` (or use `./start-tp1.sh`) |
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` (or a `[link]` error) | the worker address, the subnet, or the MTU ping failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
@@ -118,14 +137,19 @@ start` and `… copied from the head on the first start` are notes, not errors.
 
 ```sh
 nohup ./start.sh > start.log 2>&1 &      # first start: image build + copy to the worker + engine build
+# one machine: nohup ./start-tp1.sh > start.log 2>&1 &   (first start: image build + engine build)
 tail -f start.log
 ```
 
-It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build and its copy to
-the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 56.0 GiB · ≈ 20.00M
-tokens …` and `[serve] … · 16 slots · KV pool 56.0 GiB · ≤ 1,048,576 tokens a request · chunk 8192 · 3 drafts a round
-…` (a pool too small for that shows less: report it). If a rank stops, both go down and the line names the log folder
-(`.work/results/serve/`); read the last lines there and report them.
+It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
+machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
+`[kv pool] rank0 · … · 56.0 GiB · ≈ 20.00M tokens …` and `[serve] … · 16 slots · KV pool 56.0 GiB · ≤ 1,048,576 tokens a
+request · chunk 8192 · 3 drafts a round …` (a pool too small for that shows less: report it). One machine:
+`[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
+`[kv pool] rank0 · 15872 chunks · 31.0 GiB · ≈ 5.57M tokens · MemAvailable now 20.9 GiB` and `[serve] … · 8 slots · KV
+pool 31.0 GiB · ≤ 1,048,576 tokens a request …` (a pool too small for that shows less: report it). If a rank stops, the server goes down (two machines:
+both) and the line names the log folder (`.work/results/serve/`, one machine `.work/results/serve-tp1/`); read the
+last lines there and report them.
 
 ## 6. Verify
 
@@ -151,16 +175,18 @@ Tell the person:
   `reasoning_content`.
 - Tools (OpenAI `tools` / `tool_calls`), images (`image_url` parts in user messages and tool results).
 - The weights run as Mistral serves them; there is no lossy setting to turn on or off.
-- Up to 16 requests are served at once; more wait in line.
-- `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart`.
-- If it works for them, a ⭐ on [the repo](https://github.com/PlusTen-AI/Mistral-5-Nano-TP2) helps the project (ask;
+- Up to 16 requests are served at once on two machines, 8 on one; more wait in line. One machine or two: the same
+  precision; two are faster and hold a bigger KV pool.
+- `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart` (one machine: `./start-tp1.sh status`,
+  `./start-tp1.sh logs 100`, `./start-tp1.sh restart`; `./stop.sh` the same).
+- If it works for them, a ⭐ on [the repo](https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2) helps the project (ask;
   do not star on their behalf).
 
 ## Later
 
-- **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
-  at that start; the old tag stays until the person removes it (`docker image ls m5n-plus` on both machines).
-- **Remove:** `./stop.sh`, then on both machines `docker rmi` the `m5n-plus` tags and delete the repo folder (its
+- **Update:** `git pull --ff-only && ./start.sh restart` (one machine: `./start-tp1.sh restart`). A changed `docker/Dockerfile` means a new image tag, built
+  at that start; the old tag stays until the person removes it (`docker image ls m5n-plus` on each machine).
+- **Remove:** `./stop.sh`, then on each machine `docker rmi` the `m5n-plus` tags and delete the repo folder (its
   `.work/` holds the build, caches and logs). Ask before deleting the checkpoint.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),
   [docs/model.md](docs/model.md) and [CHANGELOG.md](CHANGELOG.md) first.

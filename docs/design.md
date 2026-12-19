@@ -1,4 +1,4 @@
-# Engine design — Mistral 5 Nano on two GB10 (TP = 2)
+# Engine design — Mistral 5 Nano on one or two GB10 (TP = 1 or 2)
 
 The model's math is [model.md](model.md). This page is how the engine computes it.
 
@@ -46,6 +46,22 @@ last bits; they are held to the reference gate instead (below).
   DSA, indexer, router and latent replicated, its experts as the trunk's.
 - Every all-reduce sums the ranks' partials in rank order.
 
+## TP = 1
+
+`cluster.world = 1` runs the whole model on one GB10 — the same build, the world read from the settings at start.
+Every tensor is whole on the one GPU: the 24 DeltaProduct heads (their states [24][64][128] fp32 a layer), the DSA
+KV rows and index keys of every position (the indexer picks a row's top 2048 over one list, so there is no threshold
+agreement and no merge of partials), the routed and shared experts and the dense FFNs with their whole hidden, the
+embedding and the head over the whole vocabulary, the vision tower, and the MTP's `mtp_linear` in one GEMM (K 6,144).
+The step program carries no collectives: the communication layer passes through, with no NCCL, no cable and no
+transport. Prefill lanes (P260) still split a step; the sequence-parallel projections (P261) need two ranks and are
+off. The sums a TP2 rank splits in two partials run whole here, so TP1 is its own engine to the last bits —
+deterministic and batch-invariant like TP2, held to the same reference gate (the reference's greedy tokens on both
+prompts, greedy draft rounds equal to plain greedy decoding) and to its own stage hashes (`golden/golden-tp1.json`).
+The engine takes about 62 GiB of the node (weights 54.5 GiB on the GPU and its buffers); TP1 serves 8 slots and a
+31 GiB pool, ≈ 21 GiB left at ready (`serve.model.toml` `[world.1.server]`). The drafter's verify lengths use a
+round-cost table measured at world 1.
+
 ## The wide residual and the MoE shortcut
 
 The residual is three bf16 streams. Every sublayer reads them with static sigmoid weights, then RMSNorm; writes back
@@ -59,7 +75,8 @@ and rounded once in the write.
 - **Ranks.** `./start.sh` runs `server/main.py` in the same image on both nodes: rank 0 (the head) serves HTTP and
   runs the scheduler, rank 1 replays rank 0's engine calls over a command link on the cable. At start the ranks compare
   a digest of settings, engine switches (`M5N_PATCHES`, …) and sources and refuse to run if they differ. If either goes
-  away, both go down.
+  away, both go down. At world 1 rank 0 is alone: one container, no command link, no worker steps in `./start.sh`
+  (its check says "world 1: skip" for ssh and the link).
 - **HTTP front** (`server/app.py`): vLLM-shaped API and errors; requests are queued to the scheduler thread, the only
   thread that calls the engine.
 - **Chat side** (`server/chat_model.py`, `server/m5n_proto/`): the checkpoint ships no Jinja template. `mistral_common`
@@ -86,7 +103,7 @@ and rounded once in the write.
 
 ## Scheduler (`server/scheduler.py`)
 
-- Slots (`server.slots`, 16): each running request holds one; prompts are read in 8,192-row prefill chunks, prompts
+- Slots (`server.slots`, 16; TP1 8): each running request holds one; prompts are read in 8,192-row prefill chunks, prompts
   that need several chunks taking turns one chunk each; while others decode, one decode round runs after each prompt
   call.
 - Decode is a speculative round over every decoding sequence: the drafts for each are verified in one target step, the
@@ -94,8 +111,8 @@ and rounded once in the write.
   drafts are made. Greedy requests get plain decoding's tokens, sampled ones the same distribution (P016 block
   verification for T > 0).
 - Verify lengths: a sequence's drafts a round from their own confidence (P684; P809 for greedy sequences) and the
-  round's cost from a table measured on this engine at 1, 4 and 16 sequences (P3006) — one rule at every temperature,
-  no fixed count; every rule keeps the output distribution.
+  round's cost from a table measured on this engine at 1, 4 and 16 sequences (P3006; a table for each world) — one
+  rule at every temperature, no fixed count; every rule keeps the output distribution.
 - Forced tokens: the thinking budget and loop guard (counted inside the reply's `[THINK]` block only) and
   `tool_choice` forcing — a forced call opens right after a closed thinking block, or at the reply's first token when
   the reply does not think.
@@ -106,9 +123,10 @@ and rounded once in the write.
 - The growing caches — the 8 DSA layers' and the MTP layer's [K | V] rows and index keys, half the positions a rank —
   are counted by P125 `kv_pool` in 2 MiB chunks: ≈ 2,970 B a token on each node, so 56 GiB (`server.kv_pool_gib`) ≈
   20M tokens shared by the 16 slots (uncapped, the room left gives about 23M). A request is placed when the pool holds
-  its prompt and its output reservation; a 1M-token request takes ≈ 3 GB a node.
+  its prompt and its output reservation; a 1M-token request takes ≈ 3 GB a node. At TP1 the one GPU holds every
+  position, ≈ 5,940 B a token: 31 GiB ≈ 5.57M tokens shared by 8 slots.
 - What only moves forward is the DeltaProduct state: fixed in size, ≈ 35 MiB a slot a rank (the 32 layers' states and
-  convolution rows, and records of 16 rows so a verify can roll back).
+  convolution rows, and records of 16 rows so a verify can roll back); ≈ 71 MiB a slot at TP1 (all 24 heads).
 - **Prefix checkpoints** (P146): a slot copies its DeltaProduct state at the prompt's end and at points inside it
   into buffers all slots share (least recently used first); a prompt that leaves the history part-way (an agent that
   drops the last reasoning, an edited message, the turn after a thinking-off reply) restores the longest one at or
@@ -146,6 +164,12 @@ round time × sequences):
 | 4 sequences, prose / code | 38.38 / 39.62 | 2.10 / 2.39 | 218.9 / 241.3 |
 | 16 sequences, prose / code | 66.25 / 69.29 | 1.95 / 2.25 | **470.9 / 519.6** |
 
+| TP1 · 1 sequence, prose / code | 42.14 / 42.27 | 2.09 / 2.20 | 49.7 / 52.0 |
+| TP1 · 4 sequences, prose / code | 65.91 / 67.86 | 2.08 / 2.28 | 126.3 / 134.2 |
+
+(TP1 rows: one GB10, the same form — the run that measured the TP1 round-cost table, its verify lengths still by
+TP2's table.)
+
 A copy-friendly reply (a file written again with one name changed, thinking off, one sequence) goes from 111.6 to
 281.0 tok/s with copy rounds (engine-level).
 
@@ -176,7 +200,7 @@ the drafter's P3006 and P3320, and the model-only P4670, P4671 and P4680.
 
 ## Communication
 
-The code: `engine/src/core/comm.*`, `engine/src/kernels/comm/`.
+The code: `engine/src/core/comm.*`, `engine/src/kernels/comm/`. TP1 has none of this: no cable, no collectives.
 
 - **The cable.** At every start the route to `cluster.worker_addr` gives the interface, this node's address, the RDMA
   device and its RoCE v2 GID; the other half of the same ConnectX-7 port is found on both nodes and used as a second
@@ -204,10 +228,10 @@ Where the engine differs, on purpose:
 - every all-reduce is a rank-order sum of the partials (the fork's collectives have their own order);
 - where the fork leaves a choice open (ties, sum orders), the engine fixes one rule.
 
-The gate ([engine/tests/gate.py](../engine/tests/gate.py)) runs both ranks on a short prompt (65 tokens) and a
-4,293-token document: layer by layer and by the final logits, the whole prompt in one step and in 1,000-row chunks,
+The gate ([engine/tests/gate.py](../engine/tests/gate.py)) runs both ranks (at TP1 the one) on a short prompt (65
+tokens) and a 4,293-token document: layer by layer and by the final logits, the whole prompt in one step and in 1,000-row chunks,
 the cached decode path, a drafter round, and greedy draft rounds against plain greedy decoding. Greedy decoding gives
-the reference's 17 tokens on both prompts, with drafts on and off (decode logits: top-1 1.000). Along the prompt the
+the reference's 17 tokens on both prompts, with drafts on and off (decode logits: top-1 1.000), at TP2 and at TP1. Along the prompt the
 layer differences grow with depth: MXFP8 requantization flips a code now and then and top-10-of-512 routing flips near
 ties, over 40 blocks. Two of the engine's own kernel paths on the same rows (prefill against decode kernels) differ
 from each other as much as from the reference — the model's sensitivity to sum order, not a wrong path; the whole

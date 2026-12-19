@@ -25,6 +25,11 @@
 //          logit rows → all-gather → [R][262,144] fp32 on both ranks
 // All-reduces bf16 (two ranks: order-free). Every kernel deterministic and batch-invariant; a step's kind (decode /
 // verify vs prompt chunk) is the caller's flag, never inferred from M.
+// World 1 (EngineCfg::world 1 — one GPU, tools/tensor_table.py --world 1: every tensor whole; the same build): the ops
+// carry no collectives (a sum of one partial), GDP all 24 heads (gdp.h GdpShape), the experts' / shared / dense hidden
+// whole (4096 / 4096 / 12288), embed and lm_head over the whole vocabulary (logits straight into [R][262,144]), DSA:
+// every token on the rank — its top-2048 list is the selection (idx_merge of one list) and the attention writes o
+// itself (dsa_attn nrank 1: no partials, no merge); the vision tower's rows are the embedding rows (no zeros to add).
 #pragma once
 #include <array>
 #include <functional>
@@ -78,6 +83,7 @@ struct MtpRowsT {
 
 struct EngineCfg {
   std::string model_dir, table;
+  int world = 2;  // ranks: 2 the pair (TP2), 1 one GPU (every tensor whole: the table's --world 1)
   int rank = 0;
   std::string head_ip;
   int port = 29611;
@@ -172,6 +178,7 @@ class Engine {
   const std::vector<int>& last_ids() const { return ids_; }
   const std::vector<int>& last_seq_start() const { return ss_; }
   Comm& comm() { return *comm_; }
+  int world() const { return c_.world; }
   PComm& pcomm() { return *pc_; }
   cudaStream_t stream() const { return s_; }
   Caches& caches() { return *cache_; }
@@ -236,6 +243,10 @@ class Engine {
 
  private:
   EngineCfg c_;
+  // this rank's slices of the split tensors (tools/tensor_table.py: world 2 halves, world 1 whole) — GDP heads, the
+  // merged projection's row and the core's (gdp.h gdp_shape), dense / shared expert hidden, vocabulary rows
+  int g_heads_ = kGdpH, g_n_ = kGdpN, g_core_ = kGdpCore;
+  int ffn_dense_ = kDenseHidden / 2, ffn_shared_ = kSharedHidden / 2, vocab_r_ = kVocabHalf;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
@@ -328,7 +339,7 @@ class Engine {
     bool fresh = false;
   };
   std::map<std::string, Tap> taps_;
-  void* tap_gather_ = nullptr;  // taps(): the heads' gather [2][rows][1536] bf16
+  void* tap_gather_ = nullptr;  // taps(): the heads' gather [2][rows][1536] bf16 (TP2; world 1 holds every head)
   size_t tap_gather_cap_ = 0;
 
   void build_program();  // layer.cc

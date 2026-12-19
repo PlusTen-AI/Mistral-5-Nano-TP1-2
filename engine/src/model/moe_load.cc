@@ -1,6 +1,7 @@
 // moe_load.cc — a MoE layer's 512 routed experts from the checkpoint (this rank's slices through the tensor table) into
 // kernels/moe's layout (moe.h moe_upload). Table rules: <prefix>experts.<e>.w1.weight / .w1.weight_scale split d0 (the
-// rank's 2048 hidden rows), .w2.weight / .w2.weight_scale split d1 (its 2048 hidden columns: 1024 code bytes, 64 scales).
+// rank's 2048 hidden rows), .w2.weight / .w2.weight_scale split d1 (its 2048 hidden columns: 1024 code bytes, 64 scales);
+// world 1 (tools/tensor_table.py --world 1): every one whole — the experts at hidden 4096 (kernels/moe moe_alloc).
 // moe_finish keeps one scale form (P1200).
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,9 @@
 namespace PLUS_NS {
 
 MoeExperts* moe_upload(const Weights& W, const std::string& prefix) {
-  MoeExperts* E = moe_alloc();
+  if (W.world() != 1 && W.world() != 2) qlog::fail("moe", "world %d (1 or 2)", W.world());
+  const int hid = kMoeHidden / W.world();  // this rank's expert hidden (TP2: kMoeHiddenR)
+  MoeExperts* E = moe_alloc(hid);
   std::atomic<int> next{0};
   std::vector<std::thread> th;
   const int nt = std::max(1, std::min(load_threads(), 8));
@@ -31,10 +34,10 @@ MoeExperts* moe_upload(const Weights& W, const std::string& prefix) {
                        (long long)c);
           return v;
         };
-        const auto w1 = get("w1.weight", kMoeHiddenR, kMoeLatent / 2);
-        const auto s1 = get("w1.weight_scale", kMoeHiddenR, kMoeLatent / 32);
-        const auto w2 = get("w2.weight", kMoeLatent, kMoeHiddenR / 2);
-        const auto s2 = get("w2.weight_scale", kMoeLatent, kMoeHiddenR / 32);
+        const auto w1 = get("w1.weight", hid, kMoeLatent / 2);
+        const auto s1 = get("w1.weight_scale", hid, kMoeLatent / 32);
+        const auto w2 = get("w2.weight", kMoeLatent, hid / 2);
+        const auto s2 = get("w2.weight_scale", kMoeLatent, hid / 32);
         moe_expert_put(E, e, w1.data(), s1.data(), w2.data(), s2.data());
       }
     });

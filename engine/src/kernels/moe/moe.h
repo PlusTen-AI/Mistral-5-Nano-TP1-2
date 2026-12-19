@@ -16,6 +16,9 @@
 //   write    routed + shared (each bf16) summed in fp32 in the FFN write, one rounding (the wide residual's)
 // The MTP layer's MoE is the same (prefix "mtp_layers.0."). Every kernel deterministic and batch-invariant (a row's
 // result never depends on M or the other rows: per-output fixed chains, a plan by integer counting, no float atomics).
+// World 1 (one GPU): every expert's whole hidden (4096) on the rank — the same kernels at I 4096 (lat_a8 Shape<512, 10,
+// 768, 4096>), the part then the routed latent itself (no all-reduce); the experts and the scratch carry their hidden
+// (moe_alloc / moe_scratch `hidden`: kMoeHiddenR TP2, kMoeHidden world 1 — moe_upload takes it from the table's world).
 #pragma once
 #include <string>
 
@@ -25,7 +28,7 @@ namespace PLUS_NS {
 class Weights;
 
 constexpr int kMoeExperts = 512, kMoeTopK = 10, kMoeLatent = 768, kMoeHidden = 4096;
-constexpr int kMoeHiddenR = kMoeHidden / 2;  // TP2: this rank's expert hidden
+constexpr int kMoeHiddenR = kMoeHidden / 2;  // TP2: this rank's expert hidden (world 1: kMoeHidden, every column)
 constexpr float kMoeRoutedScale = 3.16f;     // params.json moe.routed_scale (fp32, as the fork's Triton argument)
 constexpr float kMoeNormEps = 1e-5f;         // norm_eps
 
@@ -35,25 +38,27 @@ constexpr float kMoeNormEps = 1e-5f;         // norm_eps
 // else its byte form (logged) — every kernel expands them to the same byte: same bits. w1: 49,152 → 14,336 B an expert
 // (1,671,168 → 1,636,352, −2.08 %); w2 (36,096 B less) rarely fits this checkpoint (layer 5: rows span up to 11 / 31).
 struct MoeExperts;
-MoeExperts* moe_alloc();
-size_t moe_expert_bytes();  // device bytes a layer (this rank; P1200 on: the compact form's)
+MoeExperts* moe_alloc(int hidden = kMoeHiddenR);  // hidden: this rank's expert hidden (kMoeHiddenR | kMoeHidden)
+size_t moe_expert_bytes(int hidden = kMoeHiddenR);  // device bytes a layer (this rank; P1200 on: the compact form's)
 // one expert from this rank's checkpoint bytes (host, row-major): w1 [2048][384] e2m1 pairs (low nibble = even k) +
-// w1 scales [2048][24] e8m0, w2 [768][1024] + w2 scales [768][64] — packed and copied to the device (thread-safe for
-// distinct e)
+// w1 scales [2048][24] e8m0, w2 [768][1024] + w2 scales [768][64] (hidden 4096: [4096][384], [4096][24], [768][2048],
+// [768][128]) — packed and copied to the device (thread-safe for distinct e)
 void moe_expert_put(MoeExperts* E, int e, const uint8_t* w1, const uint8_t* s1, const uint8_t* w2, const uint8_t* s2);
 // after the last moe_expert_put: P1200 keeps one scale form a matrix (the compact one when every row fit) and frees the
 // other (`what` names the layer in the log); returns bit 0: w1 compact, bit 1: w2 compact
 int moe_finish(MoeExperts* E, const char* what);
 // all 512 of "<prefix>experts.<e>.w1.weight" / ".w1.weight_scale" / ".w2.weight" / ".w2.weight_scale" (prefix "layers.5.",
-// "mtp_layers.0."); tensor table: w1 / w1 scale split d0, w2 / w2 scale split d1 (model/moe_load.cc); moe_finish'ed
+// "mtp_layers.0."); tensor table: w1 / w1 scale split d0, w2 / w2 scale split d1 (model/moe_load.cc; world 1: whole —
+// the hidden kMoeHidden / W.world()); moe_finish'ed
 MoeExperts* moe_upload(const Weights& W, const std::string& prefix);
 void moe_free(MoeExperts* E);
 
 // ---- scratch for M ≤ max_rows (one per engine, calls stream-ordered; reserved at start) --------------------------
 struct MoeScratch;
-size_t moe_scratch_bytes(int max_rows);  // 8192 rows: ~0.44 GB (y fp32 [P][768] 0.25 GB, h MXFP8 [P][2048 + 64] 0.17 GB,
-                                         // P2980's tile list 15 KB)
-MoeScratch* moe_scratch(int max_rows);
+// 8192 rows: ~0.44 GB (y fp32 [P][768] 0.25 GB, h MXFP8 [P][2048 + 64] 0.17 GB, P2980's tile list 15 KB); hidden 4096:
+// h [P][4096 + 128] 0.35 GB
+size_t moe_scratch_bytes(int max_rows, int hidden = kMoeHiddenR);
+MoeScratch* moe_scratch(int max_rows, int hidden = kMoeHiddenR);  // (the experts it serves have the same hidden)
 void moe_scratch_free(MoeScratch* s);
 
 // ---- calls -------------------------------------------------------------------------------------------------------
@@ -76,7 +81,7 @@ void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, in
 
 // ---- tests (engine/tests/test_moe.py): the scratch of the last moe_experts call ----------------------------------
 struct MoeView {
-  const uint8_t *zq, *zs, *hq, *hs;  // [M][768], [M][32 (24 used)], [P][2048], [P][64]
+  const uint8_t *zq, *zs, *hq, *hs;  // [M][768], [M][32 (24 used)], [P][2048], [P][64] (4096: [P][4096], [P][128])
   const float* y;                    // [P][768]
   const int *cnt, *off, *act, *nact, *prow, *pidx;
 };

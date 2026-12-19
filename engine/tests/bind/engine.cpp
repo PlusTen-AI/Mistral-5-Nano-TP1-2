@@ -3,7 +3,7 @@
 // sequence is sampled on the GPU; kernels/sample), penalty state per slot, the speculative round loop (core/spec with
 // the model's target; the drafter model/mtp when the build has it), the vision tower's feed, the memory calls. Built by
 // tests/ext.py (family "engine": every source under src/). Every rank makes the same calls (tools/tp2.sh runs both; the
-// server mirrors rank 0's).
+// server mirrors rank 0's). cfg.world 2 (the pair) or 1 (one GPU: the table's --world 1, EngineCfg::world).
 // Kinds → kernels (docs/iface.md §1.3): PROMPT, LAST, INJECT → the prefill kernels (any rows; several sequences too:
 // server.prefill_pack — the table is by kind only, so each row gets the bits of its sequence alone); DECODE → the
 // decode kernels; VERIFY → the decode kernels with the GDP verify records (commit() keeps a prefix).
@@ -66,7 +66,8 @@ T num(const ifb::Cfg& k, const char* key, T def, F parse) {
 // None: no drafter. cfg.extra: graph_cap, idx_ws_mib (server/model.py init_extra), the server's memory floors.
 py::dict init(const py::dict& cfg) {
   const ifb::Cfg k = ifb::read_cfg(cfg);
-  if (k.world != 2) qlog::fail("init", "world %d: Mistral 5 Nano's engine runs on 2 ranks (server/model.py WORLDS)", k.world);
+  if (k.world != 1 && k.world != 2)
+    qlog::fail("init", "world %d: Mistral 5 Nano's engine runs on 2 ranks or 1 GPU (server/model.py WORLDS)", k.world);
   if (k.draft && k.draft_kind != "mtp") qlog::fail("init", "drafter %s (this engine: mtp)", k.draft_kind.c_str());
   if (!off_word(k.get("prefill_8bit", "off")))
     qlog::fail("init", "prefill_8bit \"%s\": no 8-bit prompt chunks in this engine (server/model.py PREFILL_8BIT)",
@@ -74,7 +75,7 @@ py::dict init(const py::dict& cfg) {
   if (!off_word(k.get("prefill_attn_fp8", "False")))
     qlog::fail("init", "prefill_attn_fp8: no FP8 prompt attention in this engine (server/model.py PREFILL_ATTN_FP8)");
   EngineCfg c;
-  c.model_dir = k.model, c.table = k.table, c.rank = k.rank, c.head_ip = k.head_ip, c.port = k.port;
+  c.model_dir = k.model, c.table = k.table, c.world = k.world, c.rank = k.rank, c.head_ip = k.head_ip, c.port = k.port;
   c.slots = k.slots, c.ctx = k.ctx, c.max_rows = k.max_rows, c.logit_rows = std::max(k.logit_rows, k.slots);
   c.mtp = k.draft, c.ndraft = k.draft ? k.draft_n : kMtpDrafts;
   c.graph_cap = std::max(32, num<int>(k, "graph_cap", 128, [](const std::string& v) { return std::stoi(v); }));
@@ -151,7 +152,7 @@ void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
 void draft_make() {
   const EngineCfg& c = g_e->cfg();
-  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, c.ndraft), kVocab, g_e->stream());
+  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, c.ndraft), kVocab, g_e->stream(), c.world);
   g_e->spec = g_spec.get();
   g_tg = g_e->target();
   auto verify = g_tg.verify;

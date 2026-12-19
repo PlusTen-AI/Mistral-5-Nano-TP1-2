@@ -1,4 +1,5 @@
-// load.cc — Mistral 5 Nano's weights on this rank (model/load.h: the forms; tools/tensor_table.py: the placement).
+// load.cc — Mistral 5 Nano's weights on this rank (model/load.h: the forms; tools/tensor_table.py: the placement). The
+// rank's slice widths come from the table's world (W.world(): 2 halves, 1 whole) — every check below at that width.
 #include "model/load.h"
 
 #include <chrono>
@@ -37,6 +38,8 @@ uint16_t f2bf_rn(float f) {  // round to nearest even (finite f)
 struct Loader {
   const Weights& W;
   size_t bytes = 0;
+  // this rank's slices of the split tensors (TP2 halves; world 1 whole): GDP heads, dense / shared hidden, vocabulary
+  int heads = kGdpH, dense = kDenseHidden / 2, shared = kSharedHidden / 2, vocab = kVocabHalf;
 
   template <class T>
   T* dev(const void* h, size_t nb) {
@@ -161,10 +164,12 @@ struct Loader {
     g.in = lin({a + "wq.weight", a + "wk.weight", a + "wv.weight", a + "wo_gate.weight", a + "w_decay.weight",
                 a + "w_beta.weight"}, true, PF12_GDP_IN);
     g.wo = lin({a + "wo.weight"}, true, PF12_GDP_WO);
-    if (g.in.n != kGdpN || g.in.k != kH || g.wo.n != kH || g.wo.k != kGdpCore)
+    const GdpShape gs = gdp_shape(heads);  // (TP2: kGdpN, kGdpCore, kGdpQKV)
+    if (g.in.n != gs.n || g.in.k != kH || g.wo.n != kH || g.wo.k != gs.core)
       qlog::fail("load", "%s: GDP shapes in %d×%d, wo %d×%d", a.c_str(), g.in.n, g.in.k, g.wo.n, g.wo.k);
     g.core = gdp_upload(W, sub);
-    bytes += size_t(kGdpQKV) * 4 * 2 + kGdpCore * 2 + 128;
+    if (g.core.heads != heads) qlog::fail("load", "%s: GDP core of %d heads, %d expected", a.c_str(), g.core.heads, heads);
+    bytes += size_t(gs.qkv) * 4 * 2 + gs.core * 2 + (heads == kGdpH ? 128 : 256);
     return g;
   }
 
@@ -179,12 +184,12 @@ struct Loader {
     m.sc_norm = bf(p + "shortcut_moe_pre_norm.weight", kH);
     m.sh1 = mx8({p + "shared_experts.w1"});
     m.sh2 = mx8({p + "shared_experts.w2"});
-    if (m.router.n != kExperts || m.down.n != 768 || m.up.n != kH || m.sh1.n != 2048 || m.sh2.k != 2048)
+    if (m.router.n != kExperts || m.down.n != 768 || m.up.n != kH || m.sh1.n != shared || m.sh2.k != shared)
       qlog::fail("load", "%s: MoE shapes router %d, down %d, up %d, shared %d / %d", p.c_str(), m.router.n, m.down.n,
                  m.up.n, m.sh1.n, m.sh2.k);
     if (experts) {
       m.ex = moe_upload(W, p);
-      bytes += moe_expert_bytes();
+      bytes += moe_expert_bytes(kMoeHidden / W.world());
     }
     return m;
   }
@@ -206,9 +211,12 @@ void free_moe(MoeW& m) {
 }  // namespace
 
 ModelW load_model(const Weights& W, const LoadOpts& o) {
-  if (W.world() != 2) qlog::fail("load", "world %d: the tensor table's placement is TP2", W.world());
+  if (W.world() != 1 && W.world() != 2)
+    qlog::fail("load", "world %d: the tensor table's placement is TP2 (2) or one GPU (1)", W.world());
   const auto t0 = std::chrono::steady_clock::now();
   Loader ld{W, 0};
+  const int wd = W.world();
+  ld.heads = kGdpHeads / wd, ld.dense = kDenseHidden / wd, ld.shared = kSharedHidden / wd, ld.vocab = kVocab / wd;
   ModelW M;
   // hybrid_layer_pattern (params.json; tools/tensor_table.py checks the checkpoint against it): M GDP, * DSA, E MoE,
   // - dense FFN — a block is a mixer and at most one FFN
@@ -245,7 +253,8 @@ ModelW load_model(const Weights& W, const LoadOpts& o) {
       if (B.ffn == 'd') {
         B.f.w1 = ld.mx8({f + "ffn.ffn.w1"});
         B.f.w2 = ld.mx8({f + "ffn.ffn.w2"});
-        if (B.f.w1.n != 6144 || B.f.w2.k != 6144) qlog::fail("load", "%s: dense %d / %d", f.c_str(), B.f.w1.n, B.f.w2.k);
+        if (B.f.w1.n != ld.dense || B.f.w2.k != ld.dense)
+          qlog::fail("load", "%s: dense %d / %d", f.c_str(), B.f.w1.n, B.f.w2.k);
       } else {
         B.sc = ld.conn(f + "shortcut_moe_reader.", "");
         B.m = ld.moe(f, o.experts);
@@ -254,12 +263,12 @@ ModelW load_model(const Weights& W, const LoadOpts& o) {
   }
   qlog::where_layer() = -1;
   {
-    auto e = W.slice("tok_embeddings.weight");  // this rank's vocabulary half (d0)
-    if (e.size() != size_t(kVocabHalf) * kH * 2) qlog::fail("load", "tok_embeddings: %zu bytes on this rank", e.size());
+    auto e = W.slice("tok_embeddings.weight");  // this rank's vocabulary half (d0; world 1: whole)
+    if (e.size() != size_t(ld.vocab) * kH * 2) qlog::fail("load", "tok_embeddings: %zu bytes on this rank", e.size());
     M.embed = ld.dev<bf16>(e.data(), e.size());
   }
   M.head = ld.lin({"output.weight"}, true, PF12_HEAD);
-  if (M.head.n != kVocabHalf || M.head.k != kH) qlog::fail("load", "output: %d×%d on this rank", M.head.n, M.head.k);
+  if (M.head.n != ld.vocab || M.head.k != kH) qlog::fail("load", "output: %d×%d on this rank", M.head.n, M.head.k);
   M.norm = ld.bf("norm.weight", kH);
   M.readout = ld.conn("wide_residual_readout.", "");
   M.bytes = ld.bytes;
