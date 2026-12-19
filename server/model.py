@@ -174,6 +174,20 @@ WEIGHT_GLOBS = ("*.safetensors",)
 CKPT_MARKER = "params.json"
 CKPT_INDEX = "consolidated.safetensors.index.json"
 
+# ./start.sh --ablit (server/control.py): the uncensored variant — paths.weights = <checkpoint>-Uncensored, the folder
+# tools/ablit.py makes beside the checkpoint (README "Weights"); a paths.weights already ending in it stays. → (settings,
+# what to do when that folder is missing)
+ABLIT_SUFFIX = "-Uncensored"
+
+
+def ablit_sets(S):
+    w = str(S["paths"]["weights"] or "").rstrip("/")
+    if not w:
+        raise ValueError("--ablit: set paths.weights (the original checkpoint's folder) first")
+    src = w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else w
+    return ([f"paths.weights={src + ABLIT_SUFFIX}"],
+            f"make it with `python3 tools/ablit.py {src}` on each node with the checkpoint (README \"Weights\")")
+
 
 # MODEL (optional): rank 0's server process growth after start beyond rank 1's (GiB) — the post-load check's "rank 0
 # server" take (server/main.py; the common default 0.2 is DeepSeek-V4.1's). Measured on C–D 12-18 (results mem.md): the

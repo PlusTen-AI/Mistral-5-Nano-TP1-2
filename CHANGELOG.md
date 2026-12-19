@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.1 — 2026-12-19
+- weights: the checkpoint is read by `consolidated.safetensors.index.json` as Mistral's and Hugging Face's loaders do — a sidecar shard the index points keys to replaces them (was: the start stopped on a tensor in two files); the tables of the original checkpoint are unchanged byte for byte, so are the outputs
+- the uncensored variant (README, Weights): `tools/ablit.py` makes `<checkpoint>-Uncensored` beside the checkpoint — hard links of its files, OpenUncensored's edited tensors (@ `541ca7db`, 99) as the sidecar `Plus-Ten/Mistral-5-Nano-Uncensored-Sidecar`, the index re-pointed; the original only read
+- `./start.sh --ablit` / `./start-tp1.sh --ablit`: the uncensored variant from the command line (a llama-swap entry without its own settings file) — `paths.weights` + `-Uncensored` (README Settings); `--set` still wins; the start stops with the `tools/ablit.py` command when the folder is missing, `./start.sh check` and the start say an `[ablit]` line; without the flag nothing changes
+
 ## 1.1.0 — 2026-12-19
 - engine: one GB10 (TP1, `cluster.world = 1`) beside two (TP2) — the same build, the world read at start. Every tensor whole on the one GPU: the 24 DeltaProduct heads; the DSA KV rows and index keys of every position (one top-2048 list a row: no threshold agreement, no merge of partials); the routed and shared experts and the dense FFNs with their whole hidden; embedding and head over the whole vocabulary; the vision tower; `mtp_linear` in one GEMM (K 6,144). No collectives and no cable; prefill lanes as at TP2, the sequence-parallel projections (P261) off
 - correctness at TP1: the gate against the reference forward (`tools/ref/m5n_ref.py --tp 1`; the short prompt and the 4,293-token document) — the reference's 17 greedy tokens on both, decode logits top-1 1.000, greedy draft rounds equal to plain greedy decoding; the default patch set against its base at world 1, every stage bitwise but the copy round's tokens (the base has no copy rounds: the same greedy stream, split otherwise); its own stage hashes in `golden/golden-tp1.json` (TP1 sums whole what TP2 sums in two partials: its own last bits)
