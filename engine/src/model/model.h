@@ -51,6 +51,7 @@
 #include "kernels/gdp/gdp.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/linear/linear.h"
+#include "kernels/lp/lp.h"
 #include "kernels/moe/moe.h"
 #include "model/load.h"
 #include "model/vision.h"
@@ -196,6 +197,11 @@ class Engine {
   Vision* vision() { return vis_.get(); }
   void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
 
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … row0 + len(targets) − 1 under the head — every row's final-norm row (HN) is there after
+  // any step, so no prompt_lp_next (no prompt step skips rows' work)
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
+
   // ---- tests ------------------------------------------------------------------------------------------------------
   // taps (eager steps only): rows of the step (empty: off) → after each step, per block b the reference's keys
   // (tools/ref/m5n_ref.py): b<b>.mix.in / .mix.out / .ffn.in / .ffn.out / .res, MoE .moe.c / .moe.ids / .moe.w /
@@ -213,7 +219,7 @@ class Engine {
   std::string table() const { return prog_.table(); }
   // P125: the pool after the warm-up (free memory less reserve_gib) — chunks; then the post-load check
   size_t kv_pool_init(double reserve_gib, double max_gib);
-  void warm();                       // the serving shapes' eager runs and graph captures (kv_pool_init's warm)
+  void warm();  // the serving shapes' eager runs and graph captures, prompt_lp's tile (kv_pool_init's warm)
   // the warm-up's end (the binding's, after its serving rounds — prompts, first tokens, draft rounds): the step and
   // draft graphs held now are the kept set (an idle mem_reclaim keeps them); rounds_gib: MemAvailable the serving
   // rounds took, draft_made: the draft graphs they captured — rounds_gib ÷ draft_made bounds a draft graph's size from
@@ -272,6 +278,7 @@ class Engine {
   size_t buf_bytes_ = 0;  // the step buffers' device bytes
   bf16* HN_ = nullptr;
   float* LOG_ = nullptr;
+  std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made in warm(), before the pool — else at its first call)
   // the drafter
 #if M5N_MTP
   Mtp* mtp_ = nullptr;  // (owned)

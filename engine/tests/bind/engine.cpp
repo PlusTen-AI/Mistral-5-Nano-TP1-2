@@ -32,6 +32,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "iface_bind.h"
+#include "lp_bind.h"
 #include "spec_bind.h"
 
 using namespace PLUS_NS;
@@ -566,4 +567,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_copies", [](long q) { return g_e->kv_copies(q); });
   m.def("kv_free", []() { return g_e->kv_free(); });
   m.def("kv_total", []() { return g_e->kv_total(); });
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
 }

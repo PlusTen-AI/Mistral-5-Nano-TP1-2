@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.2 — 2026-12-19
+- API: `/v1/completions` prompt log-probabilities in vLLM's two forms, not streamed — `echo` + `logprobs: N` (the prompt's tokens and the reply's first token; `max_tokens` must be 1) and `prompt_logprobs: N` (N ≤ 20) — from the model's own head (lm_head bf16, fp32 logits) over the prompt's rows, TP1 and TP2; requests that do not ask are served as before (the outputs unchanged)
+
 ## 1.1.1 — 2026-12-19
 - weights: the checkpoint is read by `consolidated.safetensors.index.json` as Mistral's and Hugging Face's loaders do — a sidecar shard the index points keys to replaces them (was: the start stopped on a tensor in two files); the tables of the original checkpoint are unchanged byte for byte, so are the outputs
 - the uncensored variant (README, Weights): `tools/ablit.py` makes `<checkpoint>-Uncensored` beside the checkpoint — hard links of its files, OpenUncensored's edited tensors (@ `541ca7db`, 99) as the sidecar `Plus-Ten/Mistral-5-Nano-Uncensored-Sidecar`, the index re-pointed; the original only read
