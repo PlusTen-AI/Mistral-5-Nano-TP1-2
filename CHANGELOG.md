@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.1 — 2026-12-19
+- common: Server: the start wait no longer takes one lost or hung ssh to the worker for a stopped rank (looks again; a missing container must be seen twice).
+- image `m5n-plus:4a5ef7fc` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.0 — 2026-12-19
 - engine: Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview` @ 734979ee, 95B, 7B active; the original checkpoint) on two GB10, TP2 — 32 gated DeltaProduct and 8 sparse-attention (DSA) mixers, 28 latent MoE layers (512 routed experts, top 10, and a shared expert) and 4 dense FFNs over a three-stream wide residual, the MTP layer, the vision tower. The DeltaProduct heads 12 a rank; the DSA heads on both ranks with the KV rows and index keys split by position (the ranks agree on each row's top-2048 threshold and merge their attention partials); the routed and shared experts and the dense FFNs by halves of their hidden, router and latent projections on both; embedding and head by vocabulary halves; the vision tower on rank 0
 - precision: Mistral's serving path (its vLLM fork `Mistral5-NemoChonk-Preview` @ 16916ca8) — routed experts MXFP4 on MXFP8 activations (W4A8); the DSA, indexer-query, dense, shared-expert and MTP linears MXFP8 W8A8, their BF16 weights rounded once at load by their `qscale_weight` as the fork's load does; the DeltaProduct and latent projections, indexer keys, embedding and vision tower BF16; router and logits fp32; DSA KV and index keys FP8 (528 B / 132 B a token and layer); decode reads the BF16 linears from a lossless 12-bit copy (P4680); no lossy setting
