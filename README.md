@@ -23,7 +23,8 @@ code, which does not run on the Spark.
 > stop and ask you. Agents: start there.
 
 <!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, the same runs for every column. Engine 1.1.5: TP2
-     on one pair and TP1 on one Spark, both 2026-12-24, each alone on its machines. A new version adds a table and keeps
+     on one pair and TP1 on one Spark, both 2026-12-24, each alone on its machines; TP2 128K measured again the same day with the same build (the first
+     sample had a ~2.4 s stall mid-fill, outside the engine). A new version adds a table and keeps
      the earlier ones. -->
 **Engine 1.1.5**
 
@@ -38,7 +39,7 @@ code, which does not run on the Spark.
 | 16K | 7,608 | 2.5 s | 5,100 | 3.8 s |
 | 32K | 7,929 | 4.9 s | 5,203 | 7.4 s |
 | 64K | **8,070** | 8.1 s | **5,234** | 12.5 s |
-| 128K | 6,932 | 18.8 s | 5,084 | 25.6 s |
+| 128K | 7,932 | 16.4 s | 5,084 | 25.6 s |
 
 <details>
 <summary>Earlier: TP2 decode 1.0.0, TP2 prefill and TP1 1.1.0</summary>
