@@ -41,8 +41,23 @@ ends the reply.
 A reply cut by max_tokens (finish "length") inside a call — its arguments not yet one whole JSON value, none yet, or a
 bare [TOOL_CALLS] at the end — gives no calls at all (the calls before it dropped too) and only the content before the
 calls (stripped), the finish reason staying "length": Meta's muse-inference rule (serving/tool_parsers/atem.py
-detect_and_parse, as DeepSeek-V4.1's engine here; the fork returns the cut call with its raw text as arguments). So the
-calls are held to the reply's end: streamed, each call is one delta (id, name, the arguments as written) at the end."""
+detect_and_parse, as DeepSeek-V4.1's engine here; the fork returns the cut call with its raw text as arguments). The same
+when the end token comes inside a call (a string, an object or an array of its arguments still open; finish "stop").
+A call whose arguments are not one JSON object (text that is no JSON, a list, a number, NaN) — the fork returns them as
+written, so the call would run with broken arguments — gives no calls: the calls' text as written ("[TOOL_CALLS]name
+[ARGS]…") goes to content after the text before them, finish "stop" (the whole reply's calls, as vLLM's hermes parser
+returns the whole output when it cannot read it). Everything else is the fork's: a name the request does not declare,
+an empty one included, is returned as written (validate_tool_names off). So the calls are held to the reply's end:
+streamed, each call is one delta (id, name, the arguments as written) at the end.
+
+P808 tool_grammar (common server/grammar.py, xgrammar in the image): Chat.call_grammar / grammar_vocab give the calls
+in the encoder's spelling — ([TOOL_CALLS] NAME [ARGS] JSON)+ then </s>, [TOOL_CALLS] and [ARGS] their token ids (no
+text can make one), NAME a declared tool's, JSON its arguments. tool_choice required / named from the forced opening
+(force_ids) on: the tool's parameters schema; auto: Chat.call_trigger = ([TOOL_CALLS], </s>) — the format has no call-end
+token, so the arm runs from the [TOOL_CALLS] the model draws to the reply's end (one or more calls; the arguments any
+JSON object, the schema where the tool says strict: true). The scheduler arms only outside the thinking, and a
+[TOOL_CALLS] drawn inside it ends the thinking first (think_other) — so every call the parser reads is under the
+grammar, as the parser reads a [TOOL_CALLS] in the thinking as a call."""
 import json
 import os
 import random
@@ -52,7 +67,7 @@ from dataclasses import dataclass
 from m5n_proto import encoding as enc
 from m5n_proto import tekken
 from proto.glm47 import coerce, schema_types  # vLLM's extract_types_from_schema / coerce_to_schema_type (one port)
-from proto.stream import Detok
+from proto.stream import Detok, qlog
 
 # ---- the frame's names (chat.py, proto/render.py; the Jinja path is not used here) ----------------------------------
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
@@ -98,7 +113,9 @@ def normalize_tools(tools):
 
 def normalize_messages(messages):
     """the request's messages as sent (the encoder converts them, ChatCompletionRequest.from_openai); input_text /
-    output_text parts read as text parts"""
+    output_text parts read as text parts. An assistant call's arguments that are not a JSON object are rendered as the
+    official encoder renders them ("" / null → {}, text that is not JSON → a JSON string, a JSON list as it is:
+    mistral_common _normalize_json_content / _parse_json_content — never a refusal), with a warning"""
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty array")
     out = []
@@ -110,8 +127,26 @@ def normalize_messages(messages):
             c = [dict(p, type="text") if isinstance(p, dict) and p.get("type") in ("input_text", "output_text") else p
                  for p in c]
             m = dict(m, content=c)
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                f = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(f, dict) and not _history_object(f.get("arguments")) and qlog:
+                    qlog.warn("chat", "a history tool call's arguments are not a JSON object: rendered as the official "
+                              "encoder writes them (\"\" / null → {}, other text → a JSON string)",
+                              key=("chat", "history-args"))
         out.append(m)
     return out
+
+
+def _history_object(a):
+    if isinstance(a, dict):
+        return True
+    if not isinstance(a, str):
+        return False
+    try:
+        return isinstance(json.loads(a), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -134,6 +169,7 @@ class Rendered:
 
 
 class Chat:
+    tool_std = True   # P808: the tools' schemas through vLLM's type aliases; one that does not compile left loose (no 400)
     media_tokens = 0  # a request's image tokens at most (server.max_media_tokens, set by main.py; 0 = no cap)
 
     def __init__(self, model_dir, plain_specials=True):
@@ -154,6 +190,9 @@ class Chat:
         self.eos = {sp[enc.EOS]}
         self.bos = sp[enc.BOS]
         self.defaults = dict(SAMPLING)
+        # P808 auto: the arm opens at the call's [TOOL_CALLS] and ends with the reply (no call-end token: call_end None)
+        self.call_trigger = (self.call, sp[enc.EOS])
+        self._gvocab = None
 
     def settings(self, S):
         """main.py's hook: the server's sampling defaults from serve.model.toml [sampling] (the card's, a request's own
@@ -228,6 +267,51 @@ class Chat:
 
     def decode(self, ids, skip_special_tokens=True):
         return self.tok.decode(list(ids), skip_special_tokens=skip_special_tokens)
+
+    # ---- P808 tool_grammar (common server/grammar.py) ---------------------------------------------------------------
+    def call_grammar(self, tools, named=None, one=False, auto=False):
+        """The reply's calls as an xgrammar structural tag, in the encoder's spelling (encoding.py: [TOOL_CALLS], the
+        name, [ARGS], json.dumps of the arguments — a call a turn's tail, </s> after the last):
+          CALL = [TOOL_CALLS] NAME [ARGS] JSON      ([TOOL_CALLS], [ARGS]: their token ids)
+        from force_ids' first token: required — any of the tools, one or more calls (one: one); named — that tool once;
+        the arguments under the tool's parameters schema (its properties, required ones, $defs, enum, pattern as
+        xgrammar's JSON schema reads them). auto (call_trigger: from the [TOOL_CALLS] the model draws to the reply's
+        end): any declared tool, one or more calls, the arguments any JSON object — the schema only when the tool says
+        strict: true (vLLM's default tool strictness, as Ergo and DeepSeek-V4.1 here). After the last call the
+        grammar ends: the end token (grammar_vocab's) is all it takes."""
+        def tok(i):
+            return {"type": "token", "token": int(i)}
+
+        calls = []
+        for t in tools:
+            f = t.get("function", t)
+            if named is not None and f.get("name") != named:
+                continue
+            p = f.get("parameters")
+            schema = p if isinstance(p, dict) and p else {"type": "object", "properties": {}}
+            if auto and f.get("strict") is not True:
+                schema = {"type": "object"}
+            calls.append({"type": "sequence", "elements": [
+                {"type": "const_string", "value": f["name"]}, tok(self.args),
+                {"type": "json_schema", "json_schema": schema, "style": "json"}]})
+        if not calls:
+            raise ValueError(f"tool_choice names {named!r}, which is not among the tools")
+        call = {"type": "sequence", "elements": [
+            tok(self.call), calls[0] if len(calls) == 1 else {"type": "or", "elements": calls}]}
+        once = (named is not None or one) and not auto
+        return {"type": "structural_tag", "format": call if once else {"type": "plus", "content": call}}
+
+    def grammar_vocab(self):
+        """P808: (each token id's bytes for xgrammar's raw vocabulary, the end ids) — a regular token its tekken bytes;
+        every special id (0 … n_special − 1: [TOOL_CALLS], [ARGS], [THINK], </s> …) bytes no text has (0xff + its id,
+        not UTF-8), so a text rule never takes one and the grammar names the ones it wants by id"""
+        if self._gvocab is None:
+            n = self.tk.n_special
+            out = [b"\xff" + str(i).encode() for i in range(n)] + [b""] * len(self.tk.ranks)
+            for b, r in self.tk.ranks.items():
+                out[n + r] = b
+            self._gvocab = (out, sorted(self.eos))
+        return self._gvocab
 
 
 # ---- the reply parser ------------------------------------------------------------------------------------------------
@@ -311,8 +395,52 @@ def typed_args(text, name, tools):
 
 class _Call:
     def __init__(self):
-        self.name, self.args, self.sent, self.id, self.held = "", "", False, "", ""
+        self.name, self.args, self.held = "", "", ""
         self.depth, self.instr, self.esc = 0, False, False
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _open(t):
+    """the end token inside a call's arguments: t (stripped) is no whole JSON value but the start of one — a string,
+    an object or an array still open (text after a first whole value is the fork's trailing text, not read)"""
+    try:
+        json.JSONDecoder().raw_decode(t)
+        return False
+    except json.JSONDecodeError:
+        pass
+    if not t or t[0] not in '{["':
+        return False
+    depth, instr, esc = 0, False, False
+    for ch in t:
+        if esc:
+            esc = False
+        elif instr:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                instr = False
+                if depth == 0:
+                    return False
+        elif ch == '"':
+            instr = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth <= 0:
+                return False
+    return True
+
+
+def _object(text):
+    """a call's returned arguments are one JSON object (strict: no NaN / Infinity — a client parses them)"""
+    try:
+        return isinstance(json.loads(text, parse_constant=_no_constant), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 class Parser:
@@ -330,7 +458,8 @@ class Parser:
         self.det = Detok(chat)
         self.state = "content"
         self.calls, self.ncall = [], 0
-        self.out = []             # the calls' events, held to the reply's end (dropped if max_tokens cuts a call)
+        self.done = []            # the finished calls (name, arguments as written, returned), held to the reply's end
+        self.raw = ""             # the calls' text as written, from the first [TOOL_CALLS] (a broken call: content)
         self.r_hold = ""          # the reasoning's trailing whitespace, held
         self.c_buf = ""           # content held: whitespace only before any other (stream), or all of it (not stream)
         self.c_nonws = False
@@ -340,6 +469,8 @@ class Parser:
         if not txt:
             return
         st = self.state
+        if st in ("name", "args"):
+            self.raw += txt
         if st == "reasoning":
             t = self.r_hold + txt
             k = len(t.rstrip())
@@ -413,33 +544,60 @@ class Parser:
 
     def _start_call(self, ev):
         self.state = "name"
+        self.raw += enc.CALLS
         if self.stream and not self.c_nonws and not self.suppress:
             self.c_buf = ""  # whitespace-only content before a call: dropped (no call slot when suppressed)
         self.calls.append(_Call())
 
-    def _end_call(self, ev, cut=False):
-        """the call ends (the next [TOOL_CALLS], the reply's end); cut: the reply ends by max_tokens → False when the
-        call is unfinished (its arguments not one whole JSON value; none; a bare [TOOL_CALLS])"""
+    def _end_call(self, ev, end=None):
+        """the call ends (the next [TOOL_CALLS], the reply's end); end: the reply's finish reason when it ends there →
+        False when the call is still open — "length" (max_tokens): its arguments not one whole JSON value (none yet
+        included, a bare [TOOL_CALLS]); the end token: arguments with a string, an object or an array still open (the
+        fork would return the cut text as the arguments; a name alone is a call with no arguments, the fork's; balanced
+        text that is no JSON is a broken call: _finish)"""
         k = self.calls[-1]
         if k.held:
             self._arg_chunk(ev, k.held)
             k.held = ""
-        if cut:
-            t = k.args.strip()
+        t = k.args.strip()
+        if end == "length":
             try:
                 json.JSONDecoder().raw_decode(t)
             except json.JSONDecodeError:
                 return False
+        elif end is not None and _open(t):
+            return False
         if not self._active() or not (k.name or k.args):
             return True
-        k.sent, k.id = True, call_id()
-        self.out.append(("tool_delta", {"index": len(self.calls) - 1, "id": k.id, "type": "function",
-                                        "function": {"name": k.name, "arguments": k.args}}))
         name = k.name.strip()
-        a = typed_args(args_json(k.args) if k.args.strip() else "{}", name, self.tools)
-        self.out.append(("tool", {"id": k.id, "type": "function", "function": {"name": name, "arguments": a}}))
-        self.ncall += 1
+        a = typed_args(args_json(k.args) if t else "{}", name, self.tools)
+        self.done.append((name, k.name, k.args, a))
         return True
+
+    def _finish(self, whole):
+        """the reply's end: the calls' events → (events, the content to append — a broken call's text —, whether the
+        returned content is stripped: calls were read). The fork's rule wherever it runs no call with broken arguments;
+        where it would, ours (the file's doc above):
+          a call left open (whole false: cut by max_tokens, or the end token inside it) → no call at all, the text
+          before the calls (the fork: the cut text as the call's arguments)
+          a call whose arguments are not one JSON object (the fork returns them as written: text, a list, a number)
+          → no call; the calls' text as written ([TOOL_CALLS]name[ARGS]…) in content, finish stop — the whole reply's
+          calls, as vLLM's parsers return the whole output as content when they cannot read it (hermes)
+          else every call, its name as written (stripped) — an undeclared or empty one too: the fork's
+          validate_tool_names is off (parser_engine_config.py:147, mistral.py:915-919)"""
+        done, self.done = self.done, []
+        if not whole:
+            return [], "", True
+        if any(not _object(a) for _, _, _, a in done):
+            return [], self.raw, True
+        out = []
+        for name, wname, wargs, a in done:
+            i = call_id()
+            out.append(("tool_delta", {"index": self.ncall, "id": i, "type": "function",
+                                       "function": {"name": wname, "arguments": wargs}}))
+            out.append(("tool", {"id": i, "type": "function", "function": {"name": name, "arguments": a}}))
+            self.ncall += 1
+        return out, "", bool(done)
 
     # -- tokens
     def feed(self, ids, final=False):
@@ -477,6 +635,7 @@ class Parser:
             elif st == "name":
                 if t == c.args:
                     self.state = "args"
+                    self.raw += enc.ARGS
                 else:
                     self._text(ev, self.c.names[t])
             else:  # args
@@ -489,18 +648,16 @@ class Parser:
             self._text(ev, self.det.flush())
             whole = True
             if self.state in ("name", "args"):
-                whole = self._end_call(ev, cut=final == "length")
-            if not whole:  # max_tokens cut a call: no calls (muse-inference atem.py detect_and_parse)
-                self.out, self.ncall = [], 0
+                whole = self._end_call(ev, end="length" if final == "length" else "stop")
+            out, raw, strip = self._finish(whole)
             self.state, self.r_hold = "content", ""
-            if self.c_buf:
-                txt = self.c_buf
-                if not self.stream and (self.ncall or not whole):
+            txt, self.c_buf = self.c_buf, ""
+            if not self.stream:
+                txt += raw
+                if strip:
                     txt = txt.strip()
-                elif self.stream and self.calls and not self.suppress:
-                    txt = ""
-                self.c_buf = ""
-                self._emit(ev, "content", txt)
-            ev += self.out
-            self.out = []
+            elif self.calls and not self.suppress:
+                txt = raw  # (content before the calls: already sent; whitespace only: dropped)
+            self._emit(ev, "content", txt)
+            ev += out
         return ev

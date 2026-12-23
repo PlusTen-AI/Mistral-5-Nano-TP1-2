@@ -49,6 +49,13 @@ spb::Samp g_s;
 const float* g_last_verify = nullptr;
 int g_last_verify_rows = 0;
 int g_ndraft = 0;  // drafts a round (0: no drafter)
+// P808 tool_grammar (iface *opt* spec_mask): run()'s masks — run draws with spb::Samp, not core/spec, so the binding
+// keeps each slot's first mask row for its next run() and puts it on that row itself (kernels/sample allow_rows);
+// spec_begin / spec_round / spec_copy use core/spec's copy (Spec::gm_set). Whichever draw comes first uses it and
+// clears the other. The device block: rows [logit_rows] ints + masks [logit_rows][W] words, made at the first use.
+std::map<int, std::vector<uint32_t>> g_rmask;
+int* g_rm_dev = nullptr;
+constexpr int kMaskW = (kVocab + 31) / 32;
 torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, g_e->stream()); }
 
 bool off_word(const std::string& v) { return v.empty() || v == "off" || v == "False" || v == "false" || v == "0"; }
@@ -99,6 +106,8 @@ void engine_close() {
   g_sq.clear(), g_first.clear();
   g_spec.reset();
   g_s.free_all(), g_pen.free_all();
+  g_rmask.clear();
+  if (g_rm_dev) cudaFree(g_rm_dev), g_rm_dev = nullptr;
   g_e.reset();
 }
 
@@ -134,6 +143,48 @@ long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& po
   }
   return g_e->ckpt_inside_done();
 }
+// P808: the pending run masks of these rows' slots onto their rows of lg [B][kVocab] (every other logit −inf; the
+// penalties after it leave −inf as it is), each used once
+void run_masks(float* lg, const std::vector<int>& slot, cudaStream_t s) {
+  std::vector<int> rows;
+  std::vector<uint32_t> m;
+  for (int b = 0; b < int(slot.size()); b++) {
+    auto it = g_rmask.find(slot[b]);
+    if (it == g_rmask.end()) continue;
+    rows.push_back(b);
+    m.insert(m.end(), it->second.begin(), it->second.end());
+    g_rmask.erase(it);
+    if (g_spec) g_spec->gm_set(slot[b], nullptr, 0);
+  }
+  if (rows.empty()) return;
+  const int cap = g_e->cfg().logit_rows;
+  if (int(rows.size()) > cap) qlog::fail("run", "%zu masked rows > %d", rows.size(), cap);
+  if (!g_rm_dev) CUDA_CHECK(cudaMalloc(&g_rm_dev, size_t(cap) * (1 + size_t(kMaskW)) * 4));
+  uint32_t* dm = reinterpret_cast<uint32_t*>(g_rm_dev + cap);
+  CUDA_CHECK(cudaMemcpyAsync(g_rm_dev, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dm, m.data(), m.size() * 4, cudaMemcpyHostToDevice, s));
+  allow_rows(lg, kVocab, kVocab, int(rows.size()), g_rm_dev, dm, kMaskW, s);
+  CUDA_CHECK(cudaStreamSynchronize(s));  // (the host vectors go out of scope)
+}
+void draft_make();
+// iface *opt* spec_mask(slot, mask): the slot's next draw only among the ids whose bit is set (rows of ⌈vocab / 32⌉
+// little-endian uint32 words; b"" clears) — core/spec gm_set for spec_begin / spec_round / spec_copy, the first row
+// kept here for run()
+void spec_mask(int s, const std::string& v) {
+  if (v.size() % (4 * size_t(kMaskW))) qlog::fail("spec_mask", "%zu bytes: not rows of %d words", v.size(), kMaskW);
+  if (v.empty()) {
+    g_rmask.erase(s);
+  } else {
+    std::vector<uint32_t>& r = g_rmask[s];
+    r.resize(kMaskW);
+    std::memcpy(r.data(), v.data(), size_t(kMaskW) * 4);
+  }
+  if (!g_spec && g_ndraft && !v.empty()) draft_make();
+  if (g_spec) g_spec->gm_set(s, v.empty() ? nullptr : v.data(), v.size());
+}
+void rmask_drop(const std::vector<int>& slots) {  // (core/spec's draw used its own copy)
+  for (int s : slots) g_rmask.erase(s);
+}
 std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss, const std::vector<double>& temp, const std::vector<int>& top_k,
                      const std::vector<double>& top_p, const std::vector<double>& min_p,
@@ -145,6 +196,7 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   cudaStream_t s = g_e->stream();
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, pf_kind(kind), false));
   const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
+  if (!g_rmask.empty()) run_masks(lg, slot, s);  // P808 (no mask pending: nothing here)
   return g_s.draw(lg, B, kVocab, pen, s);
 }
 void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
@@ -176,6 +228,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   if (lrow < 0 || lrow >= g_e->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, g_e->logit_rows_last());
   float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
   const int tok = g_spec->first(r, row);
+  rmask_drop({slot});
   r.src_ok = true;
   if (draft) g_e->draft_held({&r});
   else g_first.insert(slot);
@@ -191,6 +244,7 @@ void spec_draft(const std::vector<int>& slots) {
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
   if (!g_spec) draft_make();
   auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
+  rmask_drop(slots);
   return g_spec->round(g_tg, v, draft_next, false, 0.f);
 }
 std::map<std::string, double> spec_stats(bool reset) {
@@ -467,7 +521,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
-  m.def("reset", [](int s) { g_sq.erase(s), g_first.erase(s), g_e->reset(s); }, nogil());
+  m.def("reset", [](int s) {
+    g_sq.erase(s), g_first.erase(s), g_e->reset(s);
+    g_rmask.erase(s);
+    if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (P808: no mask outlives the slot's sequence)
+  }, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));
@@ -501,9 +559,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     if (!g_spec) draft_make();
     auto v = seqs_of({slot});
     v[0]->cap = cap;
+    rmask_drop({slot});
     return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
   }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
+  // iface *opt* spec_mask (P808 tool_grammar, the server's call grammar — server/grammar.py)
+  m.def("spec_mask", [](int s, const py::bytes& mask) {
+    const std::string v = mask;
+    py::gil_scoped_release nogil;
+    spec_mask(s, v);
+  }, py::arg("slot"), py::arg("mask"));
   m.def("draft_at", &draft_at, py::arg("slot"), py::arg("last"), py::arg("pos"), py::arg("n") = 0, nogil());
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());

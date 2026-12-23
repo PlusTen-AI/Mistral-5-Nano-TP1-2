@@ -249,6 +249,94 @@
    "why": "muse-inference atem.py detect_and_parse (boss 12-23): a call cut by max_tokens gives no calls (the ones before it too), only the text before the calls; finish stays length (the fork returned it with the raw text as arguments)"
   },
   {
+   "id": "broken-args-not-json",
+   "src": "fork vllm/parser/mistral.py:960-974 _extract_args_json returns the stripped text as the call's arguments when it is no JSON value / any first JSON value (fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8)",
+   "what": "a call whose arguments are not JSON (key=value text); the fork returns the text as the call's arguments",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "I'll check.[TOOL_CALLS]get_weather[ARGS]city=Oslo"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "I'll check.[TOOL_CALLS]get_weather[ARGS]city=Oslo"
+   },
+   "why": "ours (std 12-23, rule 3): the fork would run the call with broken arguments → no call, the reply's text as written in content, finish stop"
+  },
+  {
+   "id": "broken-args-beside-good-call",
+   "src": "fork vllm/parser/mistral.py:960-974 _extract_args_json returns the stripped text as the call's arguments when it is no JSON value / any first JSON value (fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8); vLLM hermes_tool_parser.py:116-119 (the whole output as content)",
+   "what": "a well-formed call, then one whose arguments are not JSON (a bare word value)",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": Oslo}"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": Oslo}"
+   },
+   "why": "ours on the whole reply (the standard: vLLM's JSON parsers return the whole output as content when they cannot read it): no call, the calls' text in content"
+  },
+  {
+   "id": "broken-args-json-list",
+   "src": "fork vllm/parser/mistral.py:960-974 _extract_args_json returns the stripped text as the call's arguments when it is no JSON value / any first JSON value (fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8)",
+   "what": "a call whose arguments are a JSON list, not an object; the fork returns the list as the arguments",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "[TOOL_CALLS]get_weather[ARGS][\"Paris\"]"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "[TOOL_CALLS]get_weather[ARGS][\"Paris\"]"
+   },
+   "why": "ours: arguments that are not a JSON object would run broken → the text in content, no call"
+  },
+  {
+   "id": "eos-object-open",
+   "src": "std 12-23 rule 2; fork vllm/parser/mistral.py:960-974 _extract_args_json returns the stripped text as the call's arguments when it is no JSON value / any first JSON value (fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8)",
+   "what": "the end token after a closed value while the arguments' object is still open",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\""
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "ours: the call is open (its object not closed) at the end token; the fork returns the cut text as arguments (a broken call would run) → no call, finish stop"
+  },
+  {
    "id": "zero-arg-call-no-args-token",
    "src": "Mistral 5 vLLM fork tests/parser/mistral/test_tool_calls.py:827-841 (fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8)",
    "what": "call with a name only — no [ARGS], no JSON (zero-argument tool); legacy path dropped it",
@@ -907,5 +995,10 @@
    ],
    "why": "official encoder behaviour (bug open); our encoder matches it — test pins it so a change is deliberate"
   }
- ]
+ ],
+ "std_skip": {
+  "std-undeclared-name": "official: the fork returns a call to an undeclared tool as written (Mistral 5 vLLM fork vllm/parser/engine/parser_engine_config.py:147 validate_tool_names False (mistral_config does not set it) + mistral.py:915-919 _accept_tool_name); no broken arguments, no failed request — the fork's rule kept",
+  "std-undeclared-name-beside-declared": "official: as std-undeclared-name (Mistral 5 vLLM fork vllm/parser/engine/parser_engine_config.py:147 validate_tool_names False (mistral_config does not set it) + mistral.py:915-919 _accept_tool_name)",
+  "std-render-history-args-not-json": "official: mistral_common renders history arguments that are not JSON as a JSON string (instruct.py:579-582 _parse_json_content; m5n_proto/encoding.py _parse_json) — no refusal, so kept (a warning added)"
+ }
 }

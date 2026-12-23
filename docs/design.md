@@ -116,6 +116,10 @@ and rounded once in the write.
 - Forced tokens: the thinking budget and loop guard (counted inside the reply's `[THINK]` block only) and
   `tool_choice` forcing — a forced call opens right after a closed thinking block, or at the reply's first token when
   the reply does not think.
+- Tool-call grammar (P808, xgrammar 0.2.9 in the image): a call is drawn under its grammar — `[TOOL_CALLS]` name
+  `[ARGS]` JSON, the two markers their token ids; `required` / named from the forced opening on (the tool's schema),
+  `auto` from the `[TOOL_CALLS]` the model writes to the reply's end (a declared tool, any JSON object unless the tool
+  says `strict: true`). The server's matcher sends a mask for each verify row along the drafts; the drafts stay on.
 - `/metrics` speculative counters (vLLM's names) count the scheduler's rounds; the warm-up is not in them.
 
 ## Caches and the KV pool

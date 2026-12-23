@@ -57,6 +57,7 @@ PATCH_FIXED = {
     "kv_pool": "init (the pool made at start)",
     "lin12_prefill": "load (the prefill linears' bf16 copy is not uploaded)",
     "copy_draft": "server (scheduler: copy drafts)",
+    "tool_grammar": "server (P808: the HTTP front's call grammar, server/grammar.py)",
 }
 
 
