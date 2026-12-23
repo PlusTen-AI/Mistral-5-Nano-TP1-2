@@ -603,6 +603,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return x;
   }, nogil());
   m.def("patch_on", [](const std::string& n) { return patch::on(n); });
+  // tests (step_prof --experts): the main layers' routed experts while on (counting steps run without their graph) · per
+  // block the mean distinct experts a step since the last take, and the steps · that take's mean bytes a step per block
+  m.def("expert_count", [](bool on) { g_e->expert_count(on); }, py::arg("on"), nogil());
+  m.def("expert_take", [] {
+    long n = 0;
+    auto v = g_e->expert_take(&n);
+    return std::make_pair(v, n);
+  }, nogil());
+  m.def("expert_bytes", [] { return g_e->expert_bytes(); });
   m.def("sync_mode", [](int x) { set_sync_mode(x); });
   m.def("sync", []() {
     const cudaError_t e = cudaDeviceSynchronize();

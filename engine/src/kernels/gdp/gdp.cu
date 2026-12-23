@@ -1,6 +1,6 @@
 // gdp.cu — Gated DeltaProduct core (math, regimes and contracts: gdp.h): GDP's policy of the common delta-rule library
 // (kernels/delta/delta.cuh: dec / verify / commit; kernels/delta/delta_pf.cuh: prefill, delta_pfw.cuh: P2960's wide
-// prefill) and the layer's upload.
+// prefill, delta_pfc.cuh: P2966's chunked prefill — cuDNN Frost's arithmetic) and the layer's upload.
 //
 // Library policy (GdpPolicy): 12 heads 1:1 (cluster = the head's two V-slices of 32 rows; P2960's prefill: four of 16),
 // three updates a token (product form), v 64, chunks of 4 rows on chip (prefill 8), e^g one per head =
@@ -20,6 +20,7 @@
 #include "kernels/delta/delta.cuh"
 #include "kernels/delta/delta_pf.cuh"
 #include "kernels/delta/delta_pfw.cuh"
+#include "kernels/delta/delta_pfc.cuh"
 #include "kernels/misc/p380_pdl.cuh"
 #include "model/patches.h"
 
@@ -72,10 +73,14 @@ void chk_heads(int h, const char* what) {
 
 template <class P>
 void forward_t(GdpKind kind, const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* states,
-               const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap) {
+               const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap, const int* pos) {
   if (kind == GdpKind::prefill) {
-    if (patch::on(patch::gdp_pf_wide))  // P2960: a head on kGdpPfNC CTAs + the norm kernel (delta_pfw.cuh)
-      delta::launch_pfw<P, kGdpPfNC>(gdp_consts<P>(w), in, core, o_tap, states, seq_start, B, M, s);
+    if (patch::on(patch::gdp_pf_chunk)) {  // P2966: cuDNN Frost's chunked form (delta_pfc.cuh), a head on 48 / H CTAs
+      constexpr int NC = P::kH == kGdpH ? kGdpPcNC : 2;
+      delta::launch_pfc<P, NC>(gdp_consts<P>(w), in, core, o_tap, states, seq_start, pos, B, M, s);
+    } else if (patch::on(patch::gdp_pf_wide))  // P2960: a head on kGdpPfNC CTAs + the norm kernel (delta_pfw.cuh)
+      delta::launch_pfw<P, kGdpPfNC>(gdp_consts<P>(w), in, core, o_tap, states, seq_start, B, M, s,
+                                     patch::on(patch::gdp_pf_cv2) ? delta::kPfwConv2 : 0);  // P2964: conv pairs
     else
       delta::launch_pf<P>(gdp_consts<P>(w), in, core, o_tap, states, seq_start, B, s);
     return;
@@ -178,11 +183,11 @@ GdpRec gdp_rec_at(void* base, int heads) {
 }
 
 void gdp_forward(GdpKind kind, const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* states,
-                 const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap) {
+                 const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap, const int* pos) {
   if (B <= 0) return;
-  if (w.heads == kGdpHeads) return forward_t<GdpPolicy24>(kind, w, in, core, states, seq_start, B, M, s, o_tap);
+  if (w.heads == kGdpHeads) return forward_t<GdpPolicy24>(kind, w, in, core, states, seq_start, B, M, s, o_tap, pos);
   chk_heads(w.heads, "gdp_forward");
-  forward_t<GdpPolicy>(kind, w, in, core, states, seq_start, B, M, s, o_tap);
+  forward_t<GdpPolicy>(kind, w, in, core, states, seq_start, B, M, s, o_tap, pos);
 }
 
 void gdp_verify(const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* states, GdpRec* const* recs,

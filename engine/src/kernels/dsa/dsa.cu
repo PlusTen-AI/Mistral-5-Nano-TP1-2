@@ -16,6 +16,7 @@
 #include "kernels/idxsel/idxsel.cuh"
 #include "kernels/idxsel/score.cuh"
 #include "kernels/idxsel/kwrite.cuh"
+#include "kernels/idxsel/csel2.cuh"
 #include "kernels/latent/keyfmt.cuh"
 #include "kernels/latent/pf.cuh"
 #include "model/patches.h"
@@ -626,11 +627,14 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     // GLM-5.3-Flash's prefill form: P2110 idx_sample_once — the sample's keys ≥ T0 appended by the T0 kernel, the
     // full pass scores only the pages outside the sample; P2113 idx_pf_hist — T0 and the candidates' top K by exact
     // 11-bit prefix counts (k_t0s / k_csels) instead of the radix over 8-bit key64 digits (k_t0 / k_csel). The same
-    // candidate set ⊇ the row's top K, the same lists.
+    // candidate set ⊇ the row's top K, the same lists. P2975 idx_pf_csel2 (with P2113; Flash's, common csel2.cuh):
+    // k_t0x / k_csel2 — the first histogram over the row's own key range, the same lists.
     const bool app = patch::on(patch::idx_sample_once) && p.st > 1;
     const bool hist = patch::on(patch::idx_pf_hist);
+    const bool cs2 = hist && patch::on(patch::idx_pf_csel2);
     uint64_t* T0 = reinterpret_cast<uint64_t*>(w);
     int* cnt = reinterpret_cast<int*>(w + size_t(P) * 8);
+    uint32_t* smx = reinterpret_cast<uint32_t*>(w + size_t(P) * 12);  // (P2975: the 4 spare bytes a row of the plan)
     uint32_t* ck = reinterpret_cast<uint32_t*>(w + size_t(P) * 16);
     int* cg = reinterpret_cast<int*>(ck + size_t(P) * p.ldc);
     uint32_t* Lk = reinterpret_cast<uint32_t*>(cg + size_t(P) * p.ldc);
@@ -639,7 +643,10 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
       const int rows = std::min(P, M - r0);
       iscore<1>(ns, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, Lk, p.ldk, nullptr, nullptr, nullptr, nullptr, 0);
       IDX_CHK(s, "idx.sample");
-      if (hist)
+      if (cs2)
+        idxsel::k_t0x<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, p.ldk, seqs, B, r0, c.rank, c.nrank, p.st, T0, cnt,
+                                                              ck, cg, p.ldc, app ? 1 : 0, smx);
+      else if (hist)
         idxsel::k_t0s<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, p.ldk, seqs, B, r0, c.rank, c.nrank, p.st, T0, cnt,
                                                               ck, cg, p.ldc, app ? 1 : 0);
       else
@@ -652,7 +659,10 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
       else
         iscore<2>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg, p.ldc);
       IDX_CHK(s, "idx.cands");
-      if (hist)
+      if (cs2)
+        idxsel::k_csel2<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, p.ldc, cnt, T0, smx, seqs, B, r0, c.rank,
+                                                                c.nrank, cand + (size_t)r0 * LL);
+      else if (hist)
         idxsel::k_csels<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c.rank, c.nrank,
                                                                 cand + (size_t)r0 * LL);
       else

@@ -1,8 +1,9 @@
 // moe.cu — Mistral 5 Nano's routed latent MoE (contract: moe.h): the routing (the fork's Triton routing kernel's
 // arithmetic on moe_common's topk_blocked<16, 10>), the experts (kernels/expert/lat_a8.cuh: Shape<512, 10, 768, 2048>,
-// CRelu2Fi<16>; P2980 its prefill tiles, P1200 its compact scales) and the latent RMSNorm. World 1: the experts at
-// Shape<512, 10, 768, 4096> (S1: the whole hidden; the same templates) — an expert set and a scratch carry their hidden,
-// every call takes the shape it was made with (the device layouts' pointers are the same struct: whole_t() views them).
+// CRelu2Fi<16>; P2980 its prefill tiles, P2981 their down + combine, P1200 its compact scales) and the latent RMSNorm.
+// World 1: the experts at Shape<512, 10, 768, 4096> (S1: the whole hidden; the same templates) — an expert set and a
+// scratch carry their hidden, every call takes the shape it was made with (the device layouts' pointers are the same
+// struct: whole_t() views them).
 #include "kernels/moe/moe.h"
 
 #include <atomic>
@@ -36,8 +37,10 @@ struct MoeExperts {
 struct MoeScratch {
   expert::lata8::Scratch<S> sc;
   expert::lata8::pf::Scratch<S> ps;      // P2980: the tile list
-  expert::lata8::Scratch<S1> sc1;        // (hidden kMoeHidden: these two instead)
+  expert::lata8::pf::DnScratch<S> ds;    // P2981: pair slots, running sums, chain states
+  expert::lata8::Scratch<S1> sc1;        // (hidden kMoeHidden: these three instead)
   expert::lata8::pf::Scratch<S1> ps1;
+  expert::lata8::pf::DnScratch<S1> ds1;
   uint8_t *zq = nullptr, *zs = nullptr;  // [max_rows][768], [max_rows][kLs]
   void* base = nullptr;
   int max_rows = 0, last_m = 0, hidden = kMoeHiddenR;
@@ -135,15 +138,19 @@ namespace {
 template <class SS>
 size_t scratch_bytes_t(int max_rows) {
   return expert::lata8::Scratch<SS>::bytes(max_rows) + expert::lata8::pf::Scratch<SS>::bytes(max_rows) +
-         size_t(max_rows) * (SS::L + SS::kLs) + 64;
+         expert::lata8::pf::DnScratch<SS>::bytes(max_rows) + size_t(max_rows) * (SS::L + SS::kLs) + 64;
 }
 template <class SS>
-void carve_t(MoeScratch* s, expert::lata8::Scratch<SS>& sc, expert::lata8::pf::Scratch<SS>& ps) {
+void carve_t(MoeScratch* s, expert::lata8::Scratch<SS>& sc, expert::lata8::pf::Scratch<SS>& ps,
+             expert::lata8::pf::DnScratch<SS>& ds) {
   const int max_rows = s->max_rows;
   sc.carve(s->base, max_rows);
   auto* p = static_cast<uint8_t*>(s->base) + expert::lata8::Scratch<SS>::bytes(max_rows);
   ps.carve(p, max_rows);
   p += expert::lata8::pf::Scratch<SS>::bytes(max_rows);
+  ds.carve(p, max_rows);  // (P2981's chain states start at 0: zeroed once here, every call leaves them 0)
+  CUDA_CHECK(cudaMemset(ds.cst, 0, expert::lata8::pf::DnScratch<SS>::cst_bytes(max_rows)));
+  p += expert::lata8::pf::DnScratch<SS>::bytes(max_rows);
   s->zq = p;
   s->zs = p + size_t(max_rows) * SS::L;  // L = 768: 16-B aligned rows and planes
 }
@@ -161,8 +168,8 @@ MoeScratch* moe_scratch(int max_rows, int hidden) {
   auto* s = new MoeScratch;
   s->max_rows = max_rows, s->hidden = hidden;
   CUDA_CHECK(cudaMalloc(&s->base, moe_scratch_bytes(max_rows, hidden)));
-  if (hidden == kMoeHidden) carve_t<S1>(s, s->sc1, s->ps1);
-  else carve_t<S>(s, s->sc, s->ps);
+  if (hidden == kMoeHidden) carve_t<S1>(s, s->sc1, s->ps1, s->ds1);
+  else carve_t<S>(s, s->sc, s->ps, s->ds);
   return s;
 }
 void moe_scratch_free(MoeScratch* s) {
@@ -274,9 +281,11 @@ void moe_act_rows(MoeScratch* sc, const bf16* z, int ldz, int M, cudaStream_t s)
 namespace {
 template <class SS, class OutT>
 void run_shape(const expert::lata8::Experts<SS>& d, const expert::lata8::Scratch<SS>& c,
-               const expert::lata8::pf::Scratch<SS>& ps, const MoeScratch* sc, const int* ids, const float* w, int M,
-               OutT* part, int ld, cudaStream_t s) {
-  if (M > 64 && patch::on(patch::moe_pf))
+               const expert::lata8::pf::Scratch<SS>& ps, const expert::lata8::pf::DnScratch<SS>& ds,
+               const MoeScratch* sc, const int* ids, const float* w, int M, OutT* part, int ld, cudaStream_t s) {
+  if (M > 64 && patch::on(patch::moe_pf) && patch::on(patch::moe_pf_dn))
+    expert::lata8::pf::run_dn<SS, Act>(d, c, ps, ds, sc->zq, sc->zs, ids, w, M, part, ld, s);
+  else if (M > 64 && patch::on(patch::moe_pf))
     expert::lata8::pf::run<SS, Act>(d, c, ps, sc->zq, sc->zs, ids, w, M, part, ld, s);
   else
     expert::lata8::run<SS, Act>(d, c, sc->zq, sc->zs, ids, w, M, part, ld, s);
@@ -287,8 +296,8 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   if (M <= 0) return;
   if (E->hidden != sc->hidden) qlog::fail("moe", "experts of hidden %d, scratch of %d", E->hidden, sc->hidden);
   moe_act_rows(sc, z, ldz, M, s);
-  if (E->hidden == kMoeHidden) run_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc, ids, w, M, part, ld, s);
-  else run_shape<S>(E->d, sc->sc, sc->ps, sc, ids, w, M, part, ld, s);
+  if (E->hidden == kMoeHidden) run_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc->ds1, sc, ids, w, M, part, ld, s);
+  else run_shape<S>(E->d, sc->sc, sc->ps, sc->ds, sc, ids, w, M, part, ld, s);
   CUDA_CHECK(cudaGetLastError());
   sc->last_m = M;
 }
@@ -301,6 +310,26 @@ void moe_experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, co
 void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w, int M,
                      float* part, int ld, cudaStream_t s) {
   experts(E, sc, z, ldz, ids, w, M, part, ld, s);
+}
+
+namespace {
+// the plan's used experts (nact: experts with a row, moe_common/plan.cuh total) → acc[0] += count, acc[1] += count ·
+// an expert's bytes on this rank (moe_count_used)
+__global__ void k_count(const int* __restrict__ nact, unsigned long long eb, unsigned long long* __restrict__ acc) {
+  const unsigned long long c = unsigned(*nact);
+  acc[0] += c, acc[1] += c * eb;
+}
+template <class SS>
+unsigned long long ebytes_t(const MoeExperts* E) {  // packed w1 + w2 and the scale form each matrix kept (P1200)
+  return 8ull * (SS::kUpWords + SS::kDnWords) + (E->d.upc ? SS::kUpCs : SS::kUpScales) +
+         (E->d.dnc ? SS::kDnCs : SS::kDnScales);
+}
+}  // namespace
+
+void moe_count_used(const MoeExperts* E, const MoeScratch* sc, unsigned long long* acc, cudaStream_t s) {
+  const bool w = E->hidden == kMoeHidden;
+  k_count<<<1, 1, 0, s>>>(w ? sc->sc1.nact : sc->sc.nact, w ? ebytes_t<S1>(E) : ebytes_t<S>(E), acc);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, int ldo, cudaStream_t s) {

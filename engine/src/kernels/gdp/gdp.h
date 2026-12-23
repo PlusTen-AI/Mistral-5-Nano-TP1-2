@@ -17,8 +17,10 @@
 //            and the Gram scalars k̂_w·k̂_u, q̂·k̂_u; the same rule in exact arithmetic)
 //   out      u = o·(z·sigmoid(z)) (o, z bf16), core = bf16((u·rsqrt(Σ_64 u²/64 + 1e-5))·w_h) — RMSNormGated(group 64,
 //            norm_before_gate False, silu), one weight row per head (o_norm.weight [24·64])
-// Not bit-matched to the fork's kernels (cuDNN Frost / FlashInfer Cake / FLA, their orders and approximations); checked
-// against a torch fp32 form of the same math (tests/test_delta.py gdp) and later by the reference gate.
+// The fork's decode (FlashInfer Cake / FLA fused_recurrent) is this token recurrence in fp32; its prefill on Blackwell
+// servers (F/gdp.py prefills_in_cudnn: cuDNN Frost, SM100) is the chunked form of P2966 below — other rounding points.
+// Not bit-matched to the fork's kernels (their orders and approximations); checked against torch forms of the same
+// math (tests/test_delta.py gdp: the fp32 recurrence and frost_core) and by the reference gate.
 //
 // ---- regimes (step-kind flag from the model) ----------------------------------------------------------------------
 //   dec      the common delta-rule library's decode / verify / commit (delta.cuh, GdpPolicy in gdp.cu): one CTA pair
@@ -30,6 +32,13 @@
 //            prompt split anywhere gives the bits of one call). P2960 gdp_pf_wide: its wide form (delta_pfw.cuh), a
 //            head's 64 v rows on kGdpPfNC CTAs (a cluster) instead of two — 48 SMs instead of 24 — with 16 preparing
 //            warps a CTA, then the gated norm as a second kernel in place on core: bitwise delta_pf.
+//            P2966 gdp_pf_chunk (default): the official prefill arithmetic — cuDNN Frost's chunked form (64 expanded
+//            positions a chunk, 64-token blocks, bf16 MMA operands q̂ / k̂ / v / T⁻¹ / A / S / Y / U with fp32 sums;
+//            kernels/delta/delta_pfc.cuh), a head on kGdpPcNC CTAs (24 heads: 2) — not the dec kind's bits (the fork's
+//            prefill ≠ its decode too). The chunk grid is fixed at the sequence's position 0 (`pos`): calls split at
+//            multiples of 64 tokens give one call's bits (the server cuts there: server/model.py CKPT_ALIGN 64; lanes
+//            and the checkpoint-inside split are aligned to it in model.cc), a call starting elsewhere takes the
+//            chunk's earlier positions as neutral.
 // Both: deterministic, batch-invariant (a sequence's rows never depend on the others), graph-capturable (device-indexed
 // states / rows), no global scratch.
 #pragma once
@@ -61,6 +70,8 @@ constexpr int kGdpRecRows = 16;  // rows of one sequence in one verify call: the
                                  // a P168 copy round's 15 copied tokens (server decode.copy_rows 16 — Qwen3.8's GDN form)
 constexpr int kGdpPfTC = 8;     // prefill chunk rows
 constexpr int kGdpPfNC = 4;     // P2960: CTAs a head of the wide prefill (12 heads × 4 = 48 SMs)
+constexpr int kGdpPcNC = 4;     // P2966: CTAs a head of the chunked prefill (12 heads × 4 = 48 SMs; 24 heads: 2)
+constexpr int kGdpGrid = 64;    // P2966: the chunk grid's tokens (64 tokens = 3 chunks of 64 updates)
 constexpr size_t kGdpRecRowBytes = size_t(kGdpH) * 4 + size_t(kGdpV) * 4 + size_t(kGdpK) * 4 + size_t(kGdpQKV) * 2;
 
 // ---- the shape at a head count: 12 (TP2, the constants above) or 24 (world 1: one rank holds every head) ------------
@@ -114,10 +125,11 @@ enum class GdpKind : int { dec = 0, prefill = 1 };
 
 // One layer, all sequences: core [M][768] (row stride 768; 24 heads: 1536). states [B] device array (sequence b's
 // state of this layer), seq_start [B+1] device; the head count w.heads. o_tap: if not null, [M][768] bf16 delta-rule
-// output before the gated norm (reference gate). dec: P380 dec_pdl at M ≤ 64 (launched as a programmatic dependent).
+// output before the gated norm (reference gate). pos: [M] device, the rows' absolute positions (P2966's chunk grid;
+// null: each sequence's first row at 0). dec: P380 dec_pdl at M ≤ 64 (launched as a programmatic dependent).
 // Pending verify rows must be committed first.
 void gdp_forward(GdpKind kind, const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* states,
-                 const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap = nullptr);
+                 const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap = nullptr, const int* pos = nullptr);
 
 // ---- speculative verify (dec kind): record the rows, keep the first n later ----------------------------------------
 // Record of one sequence, one layer: kGdpRecRows row records of gdp_rec_row_bytes() each (core/cache.h record mode:

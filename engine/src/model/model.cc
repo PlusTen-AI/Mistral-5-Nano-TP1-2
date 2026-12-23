@@ -223,6 +223,7 @@ Engine::~Engine() {
   free_model(W_);
   gemm_ws_free(gws_);
   if (msc_) moe_scratch_free(msc_);
+  if (ecnt_) cudaFree(ecnt_);
   for (void* p : {(void*)hold_, dsa_ws_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
                   (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
     if (p) cudaFree(p);
@@ -405,8 +406,12 @@ void Engine::run_step() {
       // row: the same bits. Before, every odd fill ran without SP (C–D 12-18, the server's cold prompts: a first fill of
       // 7,467 / 7,469 rows 1,072–1,079 ms against 7,456–7,472 even rows 986–998; 7,167 1,032 against 7,168 948–955)
       // (world 1: no SP — P261 is the pair's; core/program needs world ≥ 2 for it too)
-      const bool sp = patch::on(patch::pf_sp) && c_.world > 1;
+      bool sp = patch::on(patch::pf_sp) && c_.world > 1;
       lanes_.odd_last = sp && M % 2 && M < c_.max_rows;
+      if (patch::on(patch::gdp_pf_chunk) && lanes_.n() >= 2) {  // P2966: the lanes' bounds on the GDP chunk grid
+        for (int k = 1; k < lanes_.n(); k++) lanes_.b[k] -= (pos_[0] + lanes_.b[k]) % kGdpGrid;  // (a cut elsewhere
+        if (sp && !lanes_.even()) sp = false, lanes_.odd_last = false;  // changes its bits; odd rows: no SP)
+      }
       if (lanes_.n() >= 2)  // (P261: the SP ops are layer.cc's kSpOps)
         mode = kLanes, pm.lanes = &lanes_, pm.sp = sp;
     }
@@ -456,7 +461,8 @@ void Engine::run_step() {
       {d_ldseq_, ldseq_.data(), ldseq_.size() * sizeof(DsaSeq)},
       {d_lss_, lss_.data(), lss_.size() * 4},
   };
-  const bool graph = mode == kDec && patch::on(patch::step_graph);
+  const bool graph = mode == kDec && patch::on(patch::step_graph) && !ecount_;  // (tests: expert_count eager)
+  if (ecount_) esteps_++;
   if (graph) si_.send_pinned(up.data(), int(up.size()), size_t(si_.at(11) - si_.base()), s_);
   else si_.send(up.data(), int(up.size()), s_);
   for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
@@ -851,6 +857,32 @@ void Engine::set_input_embeds(const std::vector<int>& rows, const bf16* emb) {
 }
 
 // ---- taps (tests) -------------------------------------------------------------------------------------------------------
+void Engine::expert_count(bool on) {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  if (!ecnt_) CUDA_CHECK(cudaMalloc(&ecnt_, size_t(kBlocks) * 2 * sizeof(unsigned long long)));
+  CUDA_CHECK(cudaMemsetAsync(ecnt_, 0, size_t(kBlocks) * 2 * sizeof(unsigned long long), s_));
+  ecount_ = on, esteps_ = 0;
+}
+std::vector<double> Engine::expert_take(long* steps) {
+  std::vector<unsigned long long> c(size_t(kBlocks) * 2, 0);
+  if (ecnt_) CUDA_CHECK(cudaMemcpyAsync(c.data(), ecnt_, c.size() * sizeof(c[0]), cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  if (steps) *steps = esteps_;
+  std::vector<double> out(kBlocks, 0.0);
+  ebytes_.assign(kBlocks, 0.0);
+  double ne = 0, nb = 0;
+  for (int i = 0; i < kBlocks && esteps_; i++) {
+    out[i] = double(c[2 * i]) / esteps_, ebytes_[i] = double(c[2 * i + 1]) / esteps_;
+    ne += out[i], nb += ebytes_[i];
+  }
+  // (step_prof prints the experts; the bytes here: this rank's floor of the step's expert reads)
+  qlog::info("model", "rank %d · expert count · %ld steps · Σ blocks %.1f experts · %.1f MB a step (this rank)", c_.rank,
+             esteps_, ne, nb / 1e6);
+  if (ecnt_) CUDA_CHECK(cudaMemsetAsync(ecnt_, 0, c.size() * sizeof(c[0]), s_));
+  esteps_ = 0;
+  return out;
+}
+
 void Engine::set_taps(const std::vector<int>& rows) {
   CUDA_CHECK(cudaStreamSynchronize(s_));
   for (int r : rows)

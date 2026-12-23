@@ -14,6 +14,7 @@ the engine computes every tensor as that code does, and nothing below it. There 
 | routed experts (512 a layer, w1 / w2 in a 768 latent, clamped ReLU² between, non-gated) | MXFP4: e2m1 codes and E8M0 scales per 32 | `kernels/moe` with the common `kernels/expert` latent W4A8 library: the latent input z and the hidden h quantized to MXFP8 by the fork's expert-kernel rule, the MXFP4 tiles decoded in registers, fp32 accumulate; the clamped-ReLU² epilogue as that kernel computes it (fp32, then MXFP8); each rank's half of the hidden, the slots weighted in fp32 |
 | DSA wq / wk / wv / wo, indexer wq_b, dense w1 / w2, shared w1 / w2, `mtp_linear` | BF16 + F32 `qscale_weight` [N, K/32] (powers of two) | rounded once at load `e4m3_rne(clamp(W / s, ±448))`, the fork's load: **MXFP8 W8A8** — `kernels/gemm`, the activations MXFP8 per 32 values by the fork's scale rule (fused into the wide residual's read where it feeds them) |
 | DeltaProduct projections (q / k / v / output gate, β, decay, wo), the MoE latent down / up, the indexer's key and head weights | BF16 | `kernels/linear` bf16, fp32 accumulate; decode reads them from P4680's lossless 12-bit copy (the same bf16 operands, a quarter fewer bytes) |
+| DeltaProduct recurrence (state S [64][128]) | fp32 state | decode and verify rows: the fork's fp32 recurrence, three Householder updates a token. Prefill: cuDNN Frost's chunked form as the fork's Blackwell server path runs it (P2966): 64-update chunks and 64-token blocks from the sequence's position 0, bf16 q̂ / k̂ / M / T⁻¹ / Tβ / A / S / Y / U operands on mma.sync with fp32 sums and fp32 state (`kernels/delta/delta_pfc.cuh`) |
 | router `gate`, `router_biases` | BF16, F32 | bf16 MMA with fp32 accumulate = the fork's fp32 GEMM (bf16 products are exact in fp32); σ + bias for the choice only, top-10 with ties to the lower expert, the weights σ / Σσ × the routed scale in fp32 |
 | `output` (head), `tok_embeddings` | BF16 | vocabulary halves; the head's logits fp32 (`head_dtype float32`) |
 | norms, the wide residual's read / write / retention logits, A_log, dt_bias | BF16 | fp32 math in a fixed order (the residual's logits and A_log / dt_bias held fp32 — exact) |
@@ -181,7 +182,7 @@ A copy-friendly reply (a file written again with one name changed, thinking off,
 
 | family | what |
 |---|---|
-| `gdp` | the DeltaProduct core on the rank's 12 heads: convolution, L2-normed keys, three Householder updates a token, decay, the mamba2 output gate; decode and verify rows with their records and commit; the prefill with a head's 64 value rows on a cluster of four CTAs (P2960, the common `kernels/delta`) |
+| `gdp` | the DeltaProduct core on the rank's 12 heads: convolution, L2-normed keys, three Householder updates a token, decay, the mamba2 output gate; decode and verify rows with their records and commit; the prefill in Frost's chunked form, a head on four CTAs (P2966, the common `kernels/delta`; P2960 is its earlier recurrence form) |
 | `dsa` | the indexer (key rows, query, scores, the top-2048 select: dense, sampled bound P2110 / P2113 / P2972, prefix; the 4-head score P2973 in the common `kernels/idxsel`), the threshold agreement between ranks (P2971), the sparse MQA over FP8 [K \| V] rows (decode and the prefill core P2970, the common `kernels/latent`), the partials' merge |
 | `moe` | router and top-10, the latent down / norm / up, the routed experts' W4A8 (decode, and the prefill tile P2980 in the common `kernels/expert`), the experts' and the shared expert's partials in one all-reduce (P4670) |
 | `gemm` | the MXFP8 W8A8 linears (decode and prefill tiles, activations quantized in the CTA where they fit) |
@@ -199,7 +200,7 @@ stays; a patch adds a variant and has an off switch: `[patches] name = false` in
 its base kernel bit for bit in its unit test, and the whole default set against recorded stage hashes
 ([patch_check.py](../engine/tests/patch_check.py), `golden/`). Patches that change only the drafts or how many are
 verified keep the output distribution. Patch numbers are one list across the plus engines (common 1–999, formats
-1000s, blocks 2000s, drafters 3000s, model-only 4000s); this engine's own are its blocks' (P2960, P2970–P2973, P2980),
+1000s, blocks 2000s, drafters 3000s, model-only 4000s); this engine's own are its blocks' (P2960, P2966, P2970–P2973, P2975, P2980, P2981, P2992),
 the drafter's P3006 and P3320, and the model-only P4670, P4671 and P4680.
 
 ## Communication

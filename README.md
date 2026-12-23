@@ -22,9 +22,27 @@ code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max. TP2: engine 1.0.0 on one pair (2026-12-18); its
-     prefill measured again with --only prefill in --std's prefill form (engine 1.1.0, one pair alone, 2026-12-19). TP1:
-     engine 1.1.0 on one Spark (2026-12-19). A new version adds a column and keeps the earlier ones. -->
+<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, the same runs for every column. Engine 1.1.5: TP2
+     on one pair and TP1 on one Spark, both 2026-12-24, each alone on its machines. A new version adds a table and keeps
+     the earlier ones. -->
+**Engine 1.1.5**
+
+| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
+| :--- | ---: | ---: | ---: | ---: |
+| code | **90.0 tok/s** | **233.6 tok/s** | **50.9 tok/s** | **140.5 tok/s** |
+| JSON | 84.0 tok/s | 208.4 tok/s | 49.5 tok/s | 126.3 tok/s |
+| prose | 70.2 tok/s | 188.4 tok/s | 46.6 tok/s | 115.9 tok/s |
+
+| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
+| :--- | ---: | ---: | ---: | ---: |
+| 16K | 7,608 | 2.5 s | 5,100 | 3.8 s |
+| 32K | 7,929 | 4.9 s | 5,203 | 7.4 s |
+| 64K | **8,070** | 8.1 s | **5,234** | 12.5 s |
+| 128K | 6,932 | 18.8 s | 5,084 | 25.6 s |
+
+<details>
+<summary>Earlier: TP2 decode 1.0.0, TP2 prefill and TP1 1.1.0</summary>
+
 | Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
 | :--- | ---: | ---: | ---: | ---: |
 | code | **87.0 tok/s** | **234.9 tok/s** | **55.0 tok/s** | **136.1 tok/s** |
@@ -38,6 +56,8 @@ code, which does not run on the Spark.
 | 64K | **7,075** | 9.2 s | 4,560 | 14.3 s |
 | 128K | 6,934 | 18.8 s | 4,521 | 28.8 s |
 
+</details>
+
 **1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 20M tokens (≈ 23M uncapped) · one
 Spark: 8 at once, ≈ 5.6M tokens.**
 
@@ -50,7 +70,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.5** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -84,10 +104,16 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) @ `734979ee` | **63.3 GB** | each node | TP2 **56 GiB a node ≈ 20M tokens** · TP1 **31 GiB ≈ 5.6M tokens** |
 <!-- /CKPT -->
 
-- Run as Mistral's serving code runs them: the routed experts' MXFP4 on MXFP8 activations (W4A8); the attention,
-  indexer-query, dense, shared-expert and MTP linears MXFP8 W8A8 (their BF16 weights rounded once at load, as the
-  fork's load does); the DeltaProduct and latent projections, the indexer keys, the embedding and the vision tower
-  BF16; router and logits fp32; the KV cache and index keys FP8, the model's own cache format.
+| Precision, per part | Official (Mistral's vLLM fork, Blackwell) | Ours |
+| :--- | :--- | :--- |
+| routed experts | MXFP4 weights, MXFP8 activations (W4A8), fp32 sums | the same |
+| attention, indexer-query, dense, shared-expert and MTP linears | BF16 weights rounded once to MXFP8 at load, MXFP8 activations (W8A8) | the same |
+| DeltaProduct, decode and verify | fp32 state recurrence | the same |
+| DeltaProduct, prefill | cuDNN Frost chunk form: 64-update chunks, bf16 operands, fp32 sums and state | the same chunk form and rounding points on mma.sync (the grid fixed at the sequence's start) |
+| DeltaProduct and latent projections, indexer keys, embedding, vision tower | BF16 | the same |
+| router, logits | fp32 | the same |
+| KV cache, index keys | FP8 | the same |
+
 - One Spark: the checkpoint on it. Two: a copy on each node, at the same path (`cluster.weights_on = "both"`, the
   default); `./start.sh download` fetches the checkpoint at its pinned commit onto each (one Spark: `./start-tp1.sh
   download`). Short of disk on the worker:
@@ -109,11 +135,22 @@ The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one
 answers of 2,048 tokens after an 8K-token context with effort max, then cold prompts of 16K to 128K read alone (16K:
 the median of three).
 
+| Drafts accepted (MTP, 3 a round) · 1.1.5 | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
+| :--- | ---: | ---: | ---: | ---: |
+| code | 60 % | 60 % | 54 % | 61 % |
+| JSON | 53 % | 49 % | 51 % | 51 % |
+| prose | 39 % | 42 % | 46 % | 44 % |
+
+<details>
+<summary>Earlier (TP2 decode 1.0.0, TP1 1.1.0)</summary>
+
 | Drafts accepted (MTP, 3 a round) | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
 | :--- | ---: | ---: | ---: | ---: |
 | code | 58 % | 60 % | 60 % | 58 % |
 | JSON | 55 % | 52 % | 49 % | 49 % |
 | prose | 44 % | 41 % | 41 % | 42 % |
+
+</details>
 
 A prompt near the 1M limit (998,936 tokens) is read and answered in 333 s on two Sparks (engine 1.0.0) and in 305 s
 on one (1.1.0, the later indexer work in it), with three facts placed at 10 / 50 / 90 % of it all found.

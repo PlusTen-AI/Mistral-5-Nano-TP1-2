@@ -34,6 +34,12 @@ VERIFY_ROWS = 16  # the GDP verify records: the last token + 3 drafts, or a P168
 # emitted tokens (core/spec round).
 PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a sequence samples (GLM-5.3-Flash's frame)
 
+# MODEL: the scheduler cuts prompts (chunk ends, decode_chunk pieces, planned checkpoints, P146's prompt-end
+# checkpoint) at multiples of it — the GDP prefill's chunk grid (engine P2966: 64 tokens = 3 chunks of 64 updates on a
+# grid from position 0; a cut elsewhere starts a chunk there and changes its bits), so a restored prefix and a fresh
+# read run the same chunks.
+CKPT_ALIGN = 64
+
 # MODEL: engine binding methods (no arguments) called after eng.init, in this order, before draft_init and the KV pool
 # — through the command link on rank 0 (the other ranks replay them); e.g. host-resident tables, a second weight set.
 INIT_CALLS = ()
