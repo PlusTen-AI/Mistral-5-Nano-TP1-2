@@ -29,14 +29,20 @@ Parser (the fork's MistralParser: a state machine on [THINK] / [/THINK] / [TOOL_
 text): the reply starts in content; [THINK] opens the thinking ([THINK] inside it is dropped), [/THINK] closes it (in
 content it is dropped); with tools offered [TOOL_CALLS] starts a call (from the thinking too, which it ends): the name is
 the text up to [ARGS] (or up to a "{", which begins the arguments), the arguments the text up to the next [TOOL_CALLS] or
-the end — no call-end token: a call is complete where the next starts or the reply ends. A call's arguments: streamed as
-written (the top level's closing brace held until more follows), returned as the first JSON value of the stripped text
+the end — no call-end token: a call is complete where the next starts or the reply ends. A call's arguments: sent as
+written (streamed: whole, at the reply's end — below), returned as the first JSON value of the stripped text
 ("{}" when empty, the text when no JSON), typed by the tool's schema (vLLM's coerce_to_schema_type) and dumped again
 only when typing changed a value; ids are 9 letters / digits (MistralToolCall). Without tools [TOOL_CALLS] ends the
 thinking and the call stays text ("[TOOL_CALLS]name[ARGS]{…}", vLLM keeps the special tokens' text then). The
 reasoning's trailing whitespace is dropped; content that is whitespace only before a call is dropped, and with calls the
 returned content is stripped (not streamed: the content is returned when the reply ends). </s> (2, the only end token)
-ends the reply."""
+ends the reply.
+
+A reply cut by max_tokens (finish "length") inside a call — its arguments not yet one whole JSON value, none yet, or a
+bare [TOOL_CALLS] at the end — gives no calls at all (the calls before it dropped too) and only the content before the
+calls (stripped), the finish reason staying "length": Meta's muse-inference rule (serving/tool_parsers/atem.py
+detect_and_parse, as DeepSeek-V4.1's engine here; the fork returns the cut call with its raw text as arguments). So the
+calls are held to the reply's end: streamed, each call is one delta (id, name, the arguments as written) at the end."""
 import json
 import os
 import random
@@ -324,6 +330,7 @@ class Parser:
         self.det = Detok(chat)
         self.state = "content"
         self.calls, self.ncall = [], 0
+        self.out = []             # the calls' events, held to the reply's end (dropped if max_tokens cuts a call)
         self.r_hold = ""          # the reasoning's trailing whitespace, held
         self.c_buf = ""           # content held: whitespace only before any other (stream), or all of it (not stream)
         self.c_nonws = False
@@ -376,9 +383,9 @@ class Parser:
         return not self.suppress and (self.max_calls is None or len(self.calls) <= self.max_calls)
 
     def _args(self, ev, txt):
-        """the streaming engine's argument flow (_feed_args_char): every character passes at once, except a closing
-        brace / bracket that brings the depth to 0, held (with any held before it) until another character follows or
-        the call ends"""
+        """the streaming engine's argument flow (_feed_args_char): every character into the call's arguments, except a
+        closing brace / bracket that brings the depth to 0, held (with any held before it) until another character
+        follows or the call ends"""
         k = self.calls[-1]
         out = ""
         for ch in txt:
@@ -402,18 +409,7 @@ class Parser:
         self._arg_chunk(ev, out)
 
     def _arg_chunk(self, ev, txt):
-        k = self.calls[-1]
-        k.args += txt
-        if not self._active():
-            return
-        if not k.sent:
-            if not txt:
-                return
-            k.sent, k.id = True, call_id()
-            ev.append(("tool_delta", {"index": len(self.calls) - 1, "id": k.id, "type": "function",
-                                      "function": {"name": k.name, "arguments": txt}}))
-        elif txt:
-            ev.append(("tool_delta", {"index": len(self.calls) - 1, "function": {"arguments": txt}}))
+        self.calls[-1].args += txt  # (sent whole with the call: _end_call)
 
     def _start_call(self, ev):
         self.state = "name"
@@ -421,21 +417,29 @@ class Parser:
             self.c_buf = ""  # whitespace-only content before a call: dropped (no call slot when suppressed)
         self.calls.append(_Call())
 
-    def _end_call(self, ev):
+    def _end_call(self, ev, cut=False):
+        """the call ends (the next [TOOL_CALLS], the reply's end); cut: the reply ends by max_tokens → False when the
+        call is unfinished (its arguments not one whole JSON value; none; a bare [TOOL_CALLS])"""
         k = self.calls[-1]
         if k.held:
             self._arg_chunk(ev, k.held)
             k.held = ""
+        if cut:
+            t = k.args.strip()
+            try:
+                json.JSONDecoder().raw_decode(t)
+            except json.JSONDecodeError:
+                return False
         if not self._active() or not (k.name or k.args):
-            return
-        if not k.sent:
-            k.sent, k.id = True, call_id()
-            ev.append(("tool_delta", {"index": len(self.calls) - 1, "id": k.id, "type": "function",
-                                      "function": {"name": k.name, "arguments": ""}}))
+            return True
+        k.sent, k.id = True, call_id()
+        self.out.append(("tool_delta", {"index": len(self.calls) - 1, "id": k.id, "type": "function",
+                                        "function": {"name": k.name, "arguments": k.args}}))
         name = k.name.strip()
         a = typed_args(args_json(k.args) if k.args.strip() else "{}", name, self.tools)
-        ev.append(("tool", {"id": k.id, "type": "function", "function": {"name": name, "arguments": a}}))
+        self.out.append(("tool", {"id": k.id, "type": "function", "function": {"name": name, "arguments": a}}))
         self.ncall += 1
+        return True
 
     # -- tokens
     def feed(self, ids, final=False):
@@ -483,15 +487,20 @@ class Parser:
                     self._text(ev, self.c.names[t])
         if final:
             self._text(ev, self.det.flush())
+            whole = True
             if self.state in ("name", "args"):
-                self._end_call(ev)
+                whole = self._end_call(ev, cut=final == "length")
+            if not whole:  # max_tokens cut a call: no calls (muse-inference atem.py detect_and_parse)
+                self.out, self.ncall = [], 0
             self.state, self.r_hold = "content", ""
             if self.c_buf:
                 txt = self.c_buf
-                if not self.stream and self.ncall:
+                if not self.stream and (self.ncall or not whole):
                     txt = txt.strip()
                 elif self.stream and self.calls and not self.suppress:
                     txt = ""
                 self.c_buf = ""
                 self._emit(ev, "content", txt)
+            ev += self.out
+            self.out = []
         return ev

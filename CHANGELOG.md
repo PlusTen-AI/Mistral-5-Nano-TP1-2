@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.3 — 2026-12-23
+- common: use cases — the model's known real-use breakages of the reply parser / renderer as data (`server/usecases.json`, run by `server/usecases.py` without a GPU before a release) and `checks/server_check.py --only usecase` (the same by generation); the tool-call grammar's `chat.call_trigger` hook (absent here: unchanged)
+- tool calls cut by `max_tokens`: a reply that ends (finish `length`) inside a call — its arguments not yet a whole JSON value, none yet, or a bare `[TOOL_CALLS]` — gives no calls (the calls before it dropped too) and only the text before them, finish staying `length`, as Meta's muse-inference does (was: the fork's rule, the cut call returned with its raw text as arguments); streamed, each call now comes whole in one delta at the reply's end, so no piece of a call that is then cut is ever sent
+- image `m5n-plus:4a5ef7fc` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.2 — 2026-12-19
 - API: `/v1/completions` prompt log-probabilities in vLLM's two forms, not streamed — `echo` + `logprobs: N` (the prompt's tokens and the reply's first token; `max_tokens` must be 1) and `prompt_logprobs: N` (N ≤ 20) — from the model's own head (lm_head bf16, fp32 logits) over the prompt's rows, TP1 and TP2; requests that do not ask are served as before (the outputs unchanged)
 
