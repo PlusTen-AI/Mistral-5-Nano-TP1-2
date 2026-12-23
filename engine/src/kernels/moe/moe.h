@@ -78,6 +78,11 @@ void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz
 // RMSNorm768 of the all-reduced r: v = Σ r² (fp32, fixed order) / 768, s = rsqrtf(v + 1e-5), out = bf16(bf16(r · s) · w)
 // (vLLM's rms_norm: the normalized row rounded to bf16, then the bf16 weight product rounded)
 void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, int ldo, cudaStream_t s);
+// The last moe_experts call's used experts (the plan's nact) → acc[0] += their count, acc[1] += their bytes on this rank
+// (packed w1 + w2 + the scale form each matrix kept, P1200); acc device uint64 [2]. One thread, a plain launch after the
+// call, reads nothing the kernels write — the engine's expert-count probe (Engine::expert_count: step_prof --experts, the
+// verify step's byte floor; Flash's / DSV4.1's moe_count_used)
+void moe_count_used(const MoeExperts* E, const MoeScratch* sc, unsigned long long* acc, cudaStream_t s);
 
 // ---- tests (engine/tests/test_moe.py): the scratch of the last moe_experts call ----------------------------------
 struct MoeView {

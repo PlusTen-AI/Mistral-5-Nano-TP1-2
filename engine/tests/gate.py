@@ -28,8 +28,12 @@ After the passes (the prefill-rule patches back at their start), with the drafte
      fails), draft acceptance — without a drafter (--no-draft) D alone: rounds of no drafts (the verify / commit path,
      one row a round)
 --pf: the prefill-rule patches (engine/tests/pf_rule.py), switched in this one process (E.patch, both ranks alike):
-  both (default) A and B with them off, then on (judged against the "off" noise floor, ERNIE's thresholds) · off · on ·
-  as-is. With no prefill-rule patch (pf_rule.PF_RULE empty) every mode is one as-is pass.
+  both (default) A and B with them off, then on (judged against a noise floor with ERNIE's thresholds, boss 12-23: the
+  KL rise bound in proportion to the floor, max(0.02, (KL_X − 1) · floor KL); an NLL up to the reference's not a rise,
+  n_on − max(n_floor, n_ref). The floor is the off arm — but when a switched-on patch changes the reference with it
+  (pf_rule.REF_CHANGE: the official arithmetic, the dump made in that form) the last verified gate of the engine
+  against its own reference, per prompt and world (pf_rule.ref_floor, gate_floor.json); every line says which) · off ·
+  on · as-is. With no prefill-rule patch (pf_rule.PF_RULE empty) every mode is one as-is pass.
 The engine binding's taps (S3): E.set_taps(rows) before a step, E.taps() after it → dict {dump key: tensor [rows, …]}
 (the reference's key names; a key the engine does not tap is skipped, a key it taps is compared).
 The rank that finds the dumps compares and writes <ref>/gate-<name><tag>.txt (the other needs prompts.json only)."""
@@ -132,8 +136,10 @@ start = {n: E.patch_on(n) for n in PF}
 PASSES = ([("asis", None)] if not PF else
           {"both": [("off", False), ("on", True)], "off": [("off", False)], "on": [("on", True)],
            "as-is": [("asis", None)]}[a.pf])
+FLOOR = pf_rule.ref_floor(WORLD, PF)  # (the on arm switches every prefill-rule patch on)
 say(f"[gate] world {WORLD} · ctx {ctx} · max rows {max_rows} · logit rows {LR} · prefill-rule patches "
-    f"{start or 'none'} · passes {[p for p, _ in PASSES]}")
+    f"{start or 'none'} · passes {[p for p, _ in PASSES]} · on-arm floor "
+    f"{'off' if FLOOR is None else f'verified record {FLOOR[0]}: {sorted(FLOOR[1])}'}")
 
 
 def set_pf(on):
@@ -284,24 +290,36 @@ def one_pass(name, ids, sel, D, lab, on):
     return out
 
 
-def judge(what, sub, off, on, R, ids, sel):
+def judge(what, sub, off, on, R, ids, sel, rec=None):
+    """on against the floor: the off arm, or rec = (source, the prompt's gate_floor.json record or None) when a
+    switched-on patch changes the reference (a record over other positions is no record)"""
     T = len(ids)
     t_off, kl_off = logit_stats(off[sub], R[sub])[:2]
     t_on, kl_on = logit_stats(on[sub], R[sub])[:2]
     kl_pair = logit_stats(on[sub], off[sub])[1]
-    chk = [("KL(ref‖on)", kl_on, KL_X * kl_off + KL_ABS), ("KL(off‖on)", kl_pair, KL_PAIR * kl_off + KL_ABS),
-           ("KL rise", kl_on - kl_off, KL_RISE), ("top-1 drop", t_off - t_on, max(TOP1_DROP, 2 / len(sub)))]
     k = [i for i in sub if sel[i] + 1 < T]
-    nl = ""
     if k:
         nxt = [ids[sel[i] + 1] for i in k]
         n_off, n_ref = nll_stats(off[k], R[k], nxt)[:2]
         n_on = nll_stats(on[k], R[k], nxt)[0]
-        chk.append(("NLL rise", n_on - n_off, max(NLL_UP, NLL_REL * n_ref)))
+    f = rec[1] if rec is not None and rec[1] and rec[1]["positions"] == len(sub) else None
+    if f is not None:
+        kl_f, t_f, n_f = f["kl"], round(f["top1"] * len(sub)) / len(sub), f["nll_engine"]
+        fl = (f"floor verified record ({rec[0]}): KL {kl_f:.3e} top-1 {t_f:.3f} NLL engine {n_f:.3f} ref "
+              f"{f['nll_ref']:.3f} · off KL(ref‖off) {kl_off:.3e} top-1 {t_off:.3f}")
+    else:
+        kl_f, t_f, n_f = kl_off, t_off, n_off if k else None
+        fl = ("floor off" + ("" if rec is None else " (the reference changed but no verified record for this prompt)") +
+              f": KL(ref‖off) {kl_off:.3e} top-1 {t_off:.3f}")
+    chk = [("KL(ref‖on)", kl_on, KL_X * kl_f + KL_ABS), ("KL(off‖on)", kl_pair, KL_PAIR * kl_f + KL_ABS),
+           ("KL rise", kl_on - kl_f, max(KL_RISE, (KL_X - 1) * kl_f)),
+           ("top-1 drop", t_f - t_on, max(TOP1_DROP, 2 / len(sub)))]
+    nl = ""
+    if k:
+        chk.append(("NLL rise", n_on - max(n_f, n_ref), max(NLL_UP, NLL_REL * n_ref)))
         nl = f" · NLL off {n_off:.3f} on {n_on:.3f} ref {n_ref:.3f}"
     ok = all(v <= lim for _, v, lim in chk)
-    return ok, (f"{what}: {'PASS' if ok else 'FAIL'} at {len(sub)} positions · floor KL(ref‖off) {kl_off:.3e} "
-                f"top-1 {t_off:.3f} · on top-1 {t_on:.3f}{nl} · " +
+    return ok, (f"{what}: {'PASS' if ok else 'FAIL'} at {len(sub)} positions · {fl} · on top-1 {t_on:.3f}{nl} · " +
                 " · ".join(f"{nm} {v:.3e} ≤ {lim:.3e}" + ("" if v <= lim else " ✗") for nm, v, lim in chk))
 
 
@@ -434,7 +452,7 @@ for name in names:
     lines += dlines
     if "off" in got and "on" in got:
         ok, line = judge(f"{name} all", list(range(len(sel))), got["off"]["lg"], got["on"]["lg"], D["logits_sel"], ids,
-                         sel)
+                         sel, None if FLOOR is None else (FLOOR[0], FLOOR[1].get(name)))
         all_ok &= ok
         lines.append("noise floor " + line)
         summary.append(line)

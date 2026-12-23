@@ -106,9 +106,15 @@ u = o·(z·σ(z))   (fp32 from bf16 o, z);  y = bf16(w_h ⊙ u·rsqrt(mean₆₄
 out = y·woᵀ                                                    row-parallel, all-reduce bf16
 ```
 
-Prefill on GB10 in the fork would be FLA's chunked form over 3T pseudo-steps with bf16 k̂ and a bf16 inverse
-(`F/gdp.py:160-210`) — less exact than the token recurrence; ours keeps fp32 k̂, β, g and the update order (a prefill
-kernel may sum in its own order: reference gate). Spec decoding: the fork snapshots S per draft row; ours keeps the
+The fork's prefill on its Blackwell server path (SM100/103: `F/gdp.py:705-707` `prefills_in_cudnn`, the official
+numerics, CLAUDE.md §1 ②) is cuDNN Frost (`gated_delta_net_prefill_cudnn_in_pool`, `F/gdp.py:229-394`): the token
+expanded to its 3 updates (decay on the first, readout after the third), chunks of 64 updates, 64-token blocks, bf16
+q̂ / k̂ (l2norm kernel), bf16 M = (k̂·k̂ᵀ ⊙ decay)·β, a blockwise bf16 inverse (8×8 Gauss–Jordan in fp32, then 16 / 32 /
+64), bf16 T⁻¹·β, A, S, Y = v − bf16(K·S) (bf16 subtraction), U and decayed U, fp32 sums and fp32 state. Its FLA branch
+(`F/gdp.py:160-210`) is for the other GPUs (Hopper, sm_12x) — not the reference. Ours (P2966 gdp_pf_chunk,
+`kernels/delta/delta_pfc.cuh`) runs Frost's rounding points on mma.sync with the chunk grid fixed at position 0; the
+reference forward follows it with `--gdp-pf frost` (`tools/ref/m5n_ref.py`). Decode / verify stay the fp32 recurrence
+above (the fork's decode, FlashInfer Cake). Spec decoding: the fork snapshots S per draft row; ours keeps the
 library's record + commit (≈ 9× fewer bytes).
 
 State a sequence: S 24·64·128·4 B = 768 KiB a layer → 24 MiB (12 MiB a rank); conv 16,896 channels × 3 × 2 B = 99 KiB a

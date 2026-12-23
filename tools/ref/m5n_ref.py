@@ -12,7 +12,8 @@ the rounding points kept:
     rounded up on any mantissa bit, q = e4m3_rne(clamp(x·2^(127−e), ±448))
   · GDP (F/gdp.py, FLA fused_recurrent): merged bf16 GEMM, causal conv 4 (fp32 products in tap order, SiLU, bf16), the
     token recurrence in fp32 (decay once, three Householder updates in order, q̂ / k̂ L2-normed, q̂ · 128^−½), gated
-    RMSNorm per 64 (silu gate before the norm), row-parallel wo
+    RMSNorm per 64 (silu gate before the norm), row-parallel wo; --gdp-pf frost: the prompt pass in the fork's
+    Blackwell server prefill (cuDNN Frost's chunked form and rounding points: frost_core), decode passes as above
   · DSA (F/sparse_mqa*.py, F/indexer.py): MXFP8 q / k / v, KV rows FP8 (pow2 scale per 128 by the bit ceiling of
     amax/448), indexer LayerNorm + MXFP8 wq_b, bf16 wk / weights_proj, key LayerNorm (+bias) → bf16 → FP8 per token,
     q FP8 per head with its scale folded into the head weight, logit = s_k · Σ_h w_h · ReLU(q8_h · k8_j) over j ≤ t,
@@ -40,7 +41,7 @@ Weights: everything but the routed experts resident (~10 GB, exact bf16 images; 
 experts read per pass (only the selected ones, file pages dropped after each read).
 
   python3 tools/ref/m5n_ref.py --prompts <prompts.json> --out <dir> [--model /models] [--names short] [--decode 16]
-        [--drafts 3] [--tp 2] [--blocks 40] [--threads 8]
+        [--drafts 3] [--tp 2] [--blocks 40] [--threads 8] [--gdp-pf frost]
   python3 tools/ref/m5n_ref.py --compare <dirA> <dirB>      (determinism: every tensor's sha256 in the two runs)
 
 Writes per prompt (P = sel_positions(T): every row up to 128, else every 16th + the last 32; long prompts thinner):
@@ -226,6 +227,107 @@ def fma32(a, b, c):
     return (a.double() * b.double() + c.double()).float()
 
 
+# ---- the official GDP prefill (--gdp-pf frost): cuDNN Frost's chunked form with its rounding points — the same code
+# as engine/tests/test_delta.py frost_scan / frost_inv / frost_core (kept identical: the kernel's unit test and the gate)
+LOG2E = 1.4426950408889634
+
+
+def frost_scan(x):
+    """cuDNN Frost's chunk scan of [..., 64] fp32 values: two warp halves, Hillis–Steele shuffles (each step adds the
+    value `off` lanes down, read before the step), then the first half's total added to the second half"""
+    h = x.reshape(*x.shape[:-1], 2, 32)
+    for off in (1, 2, 4, 8, 16):
+        h = torch.cat([h[..., :off], h[..., off:] + h[..., :-off]], -1)
+    lo, hi = h[..., 0, :], h[..., 1, :]
+    return torch.cat([lo, hi + lo[..., 31:32]], -1)
+
+
+def frost_inv(M):
+    """(I + strict_lower(M))⁻¹ of M [H, 64, 64] bf16 in Frost's blockwise form (common/blockwise_inverse.py): the 8 × 8
+    diagonal blocks by Gauss–Jordan rows in fp32 (each update a product then a sum, two roundings) → bf16, then
+    8 → 16 → 32 → 64: C ← bf16(bf16(−(D⁻¹·C))·A⁻¹), C the raw M block; fp32 sums of bf16 operands"""
+    Mf = M.float()
+    X = torch.zeros_like(Mf)
+    ar = torch.arange(8, device=M.device)
+    for d in range(0, 64, 8):
+        Rw = Mf[:, d:d + 8, d:d + 8].clone()
+        Rw[:, ar, ar] = 1.0
+        for s in range(7):
+            sc = -Rw[:, :, s].clone()
+            src = Rw[:, s, :s].clone()
+            act = (ar > s)[None, :, None]
+            Rw[:, :, :s] = torch.where(act, Rw[:, :, :s] + sc[:, :, None] * src[:, None, :], Rw[:, :, :s])
+            Rw[:, :, s] = torch.where(act[:, :, 0], sc, Rw[:, :, s])
+        X[:, d:d + 8, d:d + 8] = Rw.bfloat16().float()
+    for n in (8, 16, 32):
+        for d in range(0, 64, 2 * n):
+            Di, Ai, C = X[:, d + n:d + 2 * n, d + n:d + 2 * n], X[:, d:d + n, d:d + n], Mf[:, d + n:d + 2 * n, d:d + n]
+            Tm = (-(Di @ C)).bfloat16().float()
+            X[:, d + n:d + 2 * n, d:d + n] = (Tm @ Ai).bfloat16().float()
+    return X.bfloat16()
+
+
+def frost_core(qn, kn, v, beta, g, S, pos0, scale=128 ** -0.5):
+    """One sequence's GDP prefill core in cuDNN Frost's chunked form (the official Blackwell server path: the fork's
+    F/gdp.py prefills_in_cudnn → gdp_engine.py's num_householder expansion of kernel/gdn_prefill_f16.py), with its
+    rounding points: qn [T,H,128] / kn [T,H,U,128] the l2-normed q / k in fp32 (bf16 here: Frost's l2norm output),
+    v [T,H,U,DV] the bf16 conv values, beta [T,H,U] fp32, g [T,H] the log decay (natural log), S [H,DV,128] fp32, pos0
+    the absolute position of row 0 (the chunk grid: 64 expanded positions p = 3t + u, blocks of 64 tokens, from the
+    sequence's position 0; positions outside the call neutral). Returns o [T,H,DV] bf16, S."""
+    T, H, U, DK = kn.shape
+    dev_, b16 = kn.device, torch.bfloat16
+    qb, kb, vb = qn.bfloat16().float(), kn.bfloat16().float(), v.float()
+    g2 = g.float() * LOG2E
+    P0, P1 = 3 * pos0, 3 * (pos0 + T)
+    S = S.clone().float()
+    o = torch.zeros(T, H, v.shape[-1], device=dev_)
+    low = torch.tril(torch.ones(64, 64, dtype=torch.bool, device=dev_))
+    ar = torch.arange(64, device=dev_)
+    blk_cur, Oacc, Qb, ct = None, None, None, None
+
+    def store(blk):
+        tok = 64 * blk + ar
+        ok = (tok >= pos0) & (tok < pos0 + T)
+        o[(tok - pos0)[ok]] = Oacc[:, ok].permute(1, 0, 2)
+
+    for cg in range(P0 // 64, (P1 - 1) // 64 + 1):
+        blk, cb = cg // 3, cg % 3
+        p = 64 * cg + ar
+        t, u = p // 3, p % 3
+        ok = (t >= pos0) & (t < pos0 + T)
+        ti = (t - pos0).clamp(0, T - 1)
+        Kc = torch.where(ok[None, :, None], kb[ti, :, u].permute(1, 0, 2), 0.0)       # [H,64,128]
+        Vc = torch.where(ok[None, :, None], vb[ti, :, u].permute(1, 0, 2), 0.0)       # [H,64,DV]
+        Bc = torch.where(ok[None, :], beta[ti, :, u].permute(1, 0), 0.0)               # [H,64]
+        cs = frost_scan(torch.where((ok & (u == 0))[None, :], g2[ti].permute(1, 0), 0.0))
+        cp = torch.exp2(cs)
+        Sb = S.bfloat16().float()
+        if blk != blk_cur:  # the block's first chunk in the call: Q·S_b once
+            if Oacc is not None:
+                store(blk_cur)
+            blk_cur = blk
+            tok = 64 * blk + ar
+            tv = (tok >= pos0) & (tok < pos0 + T)
+            tt = (tok - pos0).clamp(0, T - 1)
+            Qb = torch.where(tv[None, :, None], qb[tt].permute(1, 0, 2), 0.0)
+            ct = frost_scan(torch.where(tv[None, :], g2[tt].permute(1, 0), 0.0))
+            Oacc = ((Qb @ Sb.transpose(-1, -2)) * torch.exp2(ct)[:, :, None]) * scale
+        KK = Kc @ Kc.transpose(-1, -2)
+        M = torch.where(low, (KK * torch.exp2(cs[:, :, None] - cs[:, None, :])) * Bc[:, :, None], 0.0).bfloat16()
+        Tb = (frost_inv(M).float() * Bc[:, None, :]).bfloat16().float()
+        Y = (Vc - ((Kc @ Sb.transpose(-1, -2)) * cp[:, :, None]).bfloat16().float()).bfloat16().float()
+        Ua = Tb @ Y
+        dU = (Ua * torch.exp2(cs[:, 63:64] - cs)[:, :, None]).bfloat16().float()
+        S = S * cp[:, 63][:, None, None] + dU.transpose(-1, -2) @ Kc
+        pre = ct[:, (64 * cb - 1) // 3:(64 * cb - 1) // 3 + 1] if cb > 0 else torch.zeros_like(ct[:, :1])
+        jm = ar[None, :] <= (3 * ar + 2 - 64 * cb)[:, None]                              # [token, position]
+        A = torch.where(jm, ((Qb @ Kc.transpose(-1, -2)) * torch.exp2((ct - pre)[:, :, None] - cs[:, None, :])) * scale,
+                        0.0).bfloat16().float()
+        Oacc = Oacc + A @ Ua.bfloat16().float()
+    store(blk_cur)
+    return o.bfloat16(), S
+
+
 def dq_qscale(w, s):
     """BF16 weight + F32 qscale [N, K/32] (powers of two) → the official load's e4m3_rne(clamp(W/s, ±448)) · s, bf16 (exact)"""
     n, k = w.shape
@@ -381,9 +483,9 @@ class Weights:
 
 # ---------------------------------------------------------------------------------------------------------- the model
 class Ref:
-    def __init__(self, ck, W, tp, threads, log, expert_act="fi"):
+    def __init__(self, ck, W, tp, threads, log, expert_act="fi", gdp_pf="recur"):
         self.ck, self.W, self.tp, self.log = ck, W, tp, log
-        self.expert_act = expert_act
+        self.expert_act, self.gdp_pf = expert_act, gdp_pf
         self.pool = ThreadPoolExecutor(threads)
         self.reset()
 
@@ -391,7 +493,7 @@ class Ref:
         self.cache = {}
 
     # ---- GDP -------------------------------------------------------------------------------------------------------
-    def gdp(self, b, W, a, D):
+    def gdp(self, b, W, a, D, pos=None, prefill=False):
         T = a.shape[0]
         c = self.cache.setdefault(b, {"S": torch.zeros(GH, GV, GK, device=DEV),
                                       "hist": torch.zeros(3, W["conv"].shape[0], dtype=BF, device=DEV)})
@@ -411,20 +513,25 @@ class Ref:
         d, braw = db[:, :GH].float(), db[:, GH:].view(T, GH, NHH).float()
         g = -torch.exp(W["a_log"]) * Fn.softplus(d + W["dt_bias"])  # compute_log_decay (F/gdp.py:672-681), fp32
         beta = torch.sigmoid(braw)                                  # fp32 (F/gdp.py:930-936)
-        qn = q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6) * QSCALE.item()
-        kn = k / torch.sqrt(k.square().sum(-1, keepdim=True) + 1e-6)
-        S = c["S"]
-        outs = []
-        for t in range(T):                                          # the token recurrence (fused_recurrent.py:123-150)
-            S = S * torch.exp(g[t]).view(GH, 1, 1)
-            for j in range(NHH):
-                kj = kn[t, :, j]                                    # [24, 128]
-                vj = v[t, :, j] - (S * kj[:, None, :]).sum(-1)      # [24, 64]
-                vj = vj * beta[t, :, j, None]
-                S = S + vj[:, :, None] * kj[:, None, :]
-            outs.append((S * qn[t][:, None, :]).sum(-1))
-        c["S"] = S
-        o = bf(torch.stack(outs))                                   # [T, 24, 64]
+        if prefill and self.gdp_pf == "frost":                      # the official prefill: cuDNN Frost (F/gdp.py:705-707)
+            qn = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)   # Frost's l2norm (bf16 in frost_core)
+            kn = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+            o, c["S"] = frost_core(qn, kn, v, beta, g, c["S"], int(pos[0]))
+        else:
+            qn = q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6) * QSCALE.item()
+            kn = k / torch.sqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+            S = c["S"]
+            outs = []
+            for t in range(T):                                      # the token recurrence (fused_recurrent.py:123-150)
+                S = S * torch.exp(g[t]).view(GH, 1, 1)
+                for j in range(NHH):
+                    kj = kn[t, :, j]                                # [24, 128]
+                    vj = v[t, :, j] - (S * kj[:, None, :]).sum(-1)  # [24, 64]
+                    vj = vj * beta[t, :, j, None]
+                    S = S + vj[:, :, None] * kj[:, None, :]
+                outs.append((S * qn[t][:, None, :]).sum(-1))
+            c["S"] = S
+            o = bf(torch.stack(outs))                               # [T, 24, 64]
         x = o.float() * (z.view(T, GH, GV).float() * torch.sigmoid(z.view(T, GH, GV).float()))
         rstd = torch.rsqrt(x.square().sum(-1, keepdim=True) / GV + EPS)
         y = bf(x * rstd * W["onorm"].view(GH, GV).float()).view(T, GH * GV)  # gated RMSNorm (layernorm_guard.py)
@@ -540,8 +647,9 @@ class Ref:
         return routed, shared
 
     # ---- the target ------------------------------------------------------------------------------------------------
-    def forward(self, ids, pos, img=None):
-        """one step over rows ids at positions pos (consecutive, after the caches) → (hidden bf16, logits fp32, taps)"""
+    def forward(self, ids, pos, img=None, prefill=False):
+        """one step over rows ids at positions pos (consecutive, after the caches) → (hidden bf16, logits fp32, taps);
+        prefill: a prompt pass (--gdp-pf frost: the GDP core in the official prefill form)"""
         W = self.W
         x = W.embed[ids]
         if img is not None:                                         # the vision tower's rows at the [IMG] tokens (id 10)
@@ -554,7 +662,7 @@ class Ref:
             a = read(S, L["attn_conn"].read, L["attn_norm"])
             if blk["ffn"] == "moe":                                 # the routed path reads S before the mixer
                 cin = read(S, L["sc_read"], L["sc_norm"])
-            m = self.gdp(b, L, a, D) if blk["kind"] == "gdp" else self.dsa(b, L, a, pos, D)
+            m = self.gdp(b, L, a, D, pos, prefill) if blk["kind"] == "gdp" else self.dsa(b, L, a, pos, D)
             S = write(S, m.float(), L["attn_conn"])
             D["mix.in"], D["mix.out"] = a, m
             if blk["ffn"] != "none":
@@ -647,7 +755,7 @@ def run(R, tok, name, ids, a, out, hashes):
     t0 = time.time()
     ti = torch.tensor(ids, device=DEV)
     pos = torch.arange(T, device=DEV)
-    h, lg, taps = R.forward(ti, pos)
+    h, lg, taps = R.forward(ti, pos, prefill=True)
     gen = [int(lg[-1].argmax())]
     dump = {"ids": torch.tensor(ids, dtype=torch.int32), "pos_sel": psel.int(), "logits_sel": lg[psel]}
     for k_, v_ in taps.items():
@@ -753,6 +861,9 @@ def main():
     ap.add_argument("--expert-act", choices=("fi", "dense"), default="fi",
                     help="routed experts' activation: fi = FlashInfer's fp32 epilogue (the official run time), dense = "
                          "model.md's dense form (bf16 GEMM1 output and h)")
+    ap.add_argument("--gdp-pf", choices=("recur", "frost"), default="recur",
+                    help="the prompt pass's GDP core: recur = the fp32 token recurrence (the fork's decode), frost = the "
+                         "fork's Blackwell server prefill, cuDNN Frost's chunked form (the engine's P2966)")
     ap.add_argument("--compare", nargs=2, default=None)
     a = ap.parse_args()
     if a.compare:
@@ -774,12 +885,12 @@ def main():
         tok = None
     with torch.no_grad():
         W = Weights(ck, a.blocks, log)
-        R = Ref(ck, W, a.tp, a.threads, log, a.expert_act)
+        R = Ref(ck, W, a.tp, a.threads, log, a.expert_act, a.gdp_pf)
         hashes, res = {}, {}
         for name in a.names.split(","):
             res[name] = run(R, tok, name, prompts[name], a, a.out, hashes)
     meta = {"model": a.model, "params": ck.params.get("hybrid_layer_pattern"), "tp": a.tp, "decode": a.decode,
-            "expert_act": a.expert_act,
+            "expert_act": a.expert_act, "gdp_pf": a.gdp_pf,
             "drafts": a.drafts, "blocks": W.blocks, "results": res, "read_gib": round(ck.bytes / 2**30, 1),
             "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 1), "seconds": round(time.time() - t0),
             "fork": "github.com/mistral/Mistral5-NemoChonk-Preview @ 16916ca8d880553d3fa46e40715654c1b6d2f2c3"}

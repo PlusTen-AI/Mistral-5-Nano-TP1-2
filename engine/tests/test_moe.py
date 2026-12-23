@@ -15,7 +15,8 @@ fp32 (the router / down GEMMs are kernels/linear's, not tested here). Checks per
             MXFP8 h, the same routing): relative L2 error (reported; pass ≤ 1e-3)
   norm      latent RMSNorm768 of bf16(bf16(p0) + bf16(p1)) against torch's (vLLM rms_norm form): ≥ 99 % equal, ≤ 1 ulp
 --ab (instead of the checks above; rows default 4,16,96,8192): the patches' arms against the base on the same inputs, both
-ranks' slices — P2980 moe_pf (M > 64: lat_a8 pf tiles) and P1200 moe_scale4 (the compact scales: a second upload of the
+ranks' slices — P2980 moe_pf (M > 64: lat_a8 pf tiles), P2981 moe_pf_dn (with P2980: the combine in the down tiles; its
+scratch y is the park buffer — h compared, not y) and P1200 moe_scale4 (the compact scales: a second upload of the
 layer with the patch on at moe_alloc): part fp32 / bf16 bitwise the base's (and at M > 64 the scratch's h / y), then
 µs a call (rank 0, CUDA events, median of --reps timed calls after 2 warm ones, a 64 MiB write before each call so the
 experts' weights come from DRAM as in a step), and the layer's scale spans (rows > 3: P1200 keeps the byte form).
@@ -128,8 +129,9 @@ if a.ab:
     flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
     e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
-    def call(h, pf, z, ids, w, f32):
+    def call(h, pf, z, ids, w, f32, dn=False):
         m.patch_set("moe_pf", pf)
+        m.patch_set("moe_pf_dn", dn)
         return m.experts(h, sc, z, ids, w, f32)
 
     def timed(fn, n):
@@ -151,45 +153,49 @@ if a.ab:
         lg = (c.float() @ gate.float().t()).contiguous()
         z = (c.float() @ down.float().t()).bfloat16().contiguous()
         ids, w = m.route(lg, bias)
-        arms = [("P1200", False, HC)] + ([("P2980", True, HB), ("P2980+P1200", True, HC)] if M > 64 else [])
+        arms = [("P1200", False, HC, False)] + ([("P2980", True, HB, False), ("P2980+P1200", True, HC, False),
+                                                 ("P2981+P2980", True, HB, True), ("P2981+P2980+P1200", True, HC, True)]
+                                                if M > 64 else [])
         for r in range(2):
             b32 = call(HB[r], False, z, ids, w, True)
             vb = m.view(sc, M) if M > 64 else None
             b16 = call(HB[r], False, z, ids, w, False)
-            for name, pf, HH in arms:
-                p32 = call(HH[r], pf, z, ids, w, True)
+            for name, pf, HH, dn in arms:
+                p32 = call(HH[r], pf, z, ids, w, True, dn)
                 extra = ""
                 if vb is not None:
                     v = m.view(sc, M)
                     dh = int((v[2] != vb[2]).sum()) + int((v[3] != vb[3]).sum())
-                    dy = int((v[4].view(torch.int32) != vb[4].view(torch.int32)).sum())
-                    extra = f", scratch h {dh} bytes / y {dy} values differ"
+                    dy = 0 if dn else int((v[4].view(torch.int32) != vb[4].view(torch.int32)).sum())
+                    extra = f", scratch h {dh} bytes" + ("" if dn else f" / y {dy} values") + " differ"
                     ok_s = dh == 0 and dy == 0
                 else:
                     ok_s = True
-                p16 = call(HH[r], pf, z, ids, w, False)
+                p16 = call(HH[r], pf, z, ids, w, False, dn)
                 d32 = int((p32.view(torch.int32) != b32.view(torch.int32)).sum())
                 d16 = int((p16.view(torch.int16) != b16.view(torch.int16)).sum())
                 say(f"{tag} rank {r} {name} = base", d32 == 0 and d16 == 0 and ok_s,
                     f"part fp32 {d32} / bf16 {d16} values differ{extra}")
-        for pf in ([False, True] if M > 64 else [False]):  # the w2 compact path (synthetic scales), rank 0
-            q32 = call(HSB, pf, z, ids, w, True)
-            c32 = call(HSC, pf, z, ids, w, True)
+        for pf, dn in ([(False, False), (True, False), (True, True)] if M > 64 else [(False, False)]):
+            # the w2 compact path (synthetic scales), rank 0 (P2981: against the base path's bytes form)
+            q32 = call(HSB, False if dn else pf, z, ids, w, True)
+            c32 = call(HSC, pf, z, ids, w, True, dn)
             d32 = int((q32.view(torch.int32) != c32.view(torch.int32)).sum())
-            say(f"{tag} synthetic w2 scales {'P2980' if pf else 'base'}: compact = bytes", d32 == 0, f"{d32} values differ")
+            arm = "P2981+P2980" if dn else "P2980" if pf else "base"
+            say(f"{tag} synthetic w2 scales {arm}: compact = bytes", d32 == 0, f"{d32} values differ")
         n = a.reps or (50 if M <= 64 else 15)
         res = []
-        for name, pf, HH in [("base", False, HB)] + arms:
-            md, lo, hi = timed(lambda: call(HH[0], pf, z, ids, w, False), n)
+        for name, pf, HH, dn in [("base", False, HB, False)] + arms:
+            md, lo, hi = timed(lambda: call(HH[0], pf, z, ids, w, False, dn), n)
             res.append(f"{name} {md:.1f} ({lo:.1f}–{hi:.1f})")
         print(f"[moe] {tag} µs a call (rank 0, bf16 part, median (min–max) of {n}): " + " · ".join(res), flush=True)
         if M > 64:  # where a call's time goes: one call an arm under the profiler, µs by kernel
             from torch.profiler import ProfilerActivity, profile
-            for name, pf, HH in [("base", False, HB)] + arms:
+            for name, pf, HH, dn in [("base", False, HB, False)] + arms:
                 flush.zero_()
                 torch.cuda.synchronize()
                 with profile(activities=[ProfilerActivity.CUDA]) as prof:
-                    call(HH[0], pf, z, ids, w, False)
+                    call(HH[0], pf, z, ids, w, False, dn)
                     torch.cuda.synchronize()
                 ks = []
                 for ev in prof.key_averages():
@@ -200,6 +206,7 @@ if a.ab:
                 ks.sort(reverse=True)
                 print(f"[moe] {tag} {name} kernels µs: " + " · ".join(f"{k} {t:.0f}" for t, k in ks[:8]), flush=True)
     m.patch_set("moe_pf", True)
+    m.patch_set("moe_pf_dn", True)
     m.patch_set("moe_scale4", True)
     m.scratch_free(sc)
     for h in HB + HC + [HSB, HSC]:

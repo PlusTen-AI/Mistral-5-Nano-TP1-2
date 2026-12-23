@@ -22,7 +22,8 @@ DeepGEMM logits, the exact softmax).
   LC (--lc: only this) P2973 idx_score_rp's scores and lists bit for bit against k_score (prefill and decode tiles,
      odd and even rows, 1 … 4 sequences); then the prefill sampled bound's forms on lanes of 2048 rows at 63,488 and
      129,024 (one slot of 131,076 tokens): P2110 idx_sample_once, P2113 idx_pf_hist, P2972 idx_pf_st, P2973 and fixed
-     strides (M5N_IDX_ST) — each rank's list = the dense path's, entry for entry; µs a call (median of 5, rank 0, the
+     strides (M5N_IDX_ST), P2975 idx_pf_csel2 off / on — each rank's list = the dense path's, entry for entry
+     (DSA_LC_FORMS=i,j: those LC_FORMS only; DSA_LC_RP=0: P2973's checks skipped); µs a call (median of 5, rank 0, the
      engine's 512 MiB workspace) and its synchronized stages (idx.sample / idx.t0 / idx.cands / idx.csel).
   python3 engine/tests/test_dsa.py [--lc]     (dev container, one GPU)"""
 import functools
@@ -441,8 +442,12 @@ LC_FORMS = [  # (name, patches, stride env); the patches not named keep their de
                                  "idx_pf_st": True}, ""),
     ("P2110+P2113+P2973, st 2", {"idx_score_rp": True, "idx_sample_once": True, "idx_pf_hist": True}, "2"),
     ("P2110+P2113+P2973, st 8", {"idx_score_rp": True, "idx_sample_once": True, "idx_pf_hist": True}, "8"),
+    ("P2110+P2113+P2972+P2973, csel2 off", {"idx_score_rp": True, "idx_sample_once": True, "idx_pf_hist": True,
+                                            "idx_pf_st": True, "idx_pf_csel2": False}, ""),
+    ("P2110+P2113+P2972+P2973+P2975 csel2", {"idx_score_rp": True, "idx_sample_once": True, "idx_pf_hist": True,
+                                             "idx_pf_st": True, "idx_pf_csel2": True}, ""),
 ]
-LC_PATCHES = ("idx_score_rp", "idx_sample_once", "idx_pf_hist", "idx_pf_st")
+LC_PATCHES = ("idx_score_rp", "idx_sample_once", "idx_pf_hist", "idx_pf_st", "idx_pf_csel2")
 
 
 def lc():
@@ -455,6 +460,8 @@ def lc():
               ("pf 65 @130,000", [(0, 130000, 0, 65)], True), ("dec 3 @131,000", [(0, 131000, 0, 3)], False),
               ("dec16 4 seqs", [(0, 131072, 0, 4), (1, 70000, 4, 4), (2, 3000, 8, 4), (3, 500, 12, 4)], False),
               ("dec 4 seqs × 5", [(0, 131071, 0, 5), (1, 69999, 5, 5), (2, 13000, 10, 5), (3, 2100, 15, 5)], False)]
+    if os.environ.get("DSA_LC_RP", "1") != "1":  # (DSA_LC_RP=0: P2973's checks skipped — a run of the LC forms only)
+        shapes = []
     for name, seqs, pf in shapes:
         M = sum(x[3] for x in seqs)
         max_pos = max(p0 + n - 1 for _, p0, _, n in seqs)
@@ -479,7 +486,8 @@ def lc():
         q8, wq = m.query(bf16r(M, IH * ID, 2.0), bf16r(M, IH, 4.0))
         wsr = (512 << 20) // max(1, m_ws_row(max_pos))  # the engine's workspace (serve.model.toml idx_ws_mib 512)
         ref = [m.select(q8, wq, sq, max_pos, True, keys[r], LOC // 64, r, NR, 0, M) for r in range(NR)]
-        for fname, pat, st in LC_FORMS:
+        sel_forms = [int(x) for x in os.environ.get("DSA_LC_FORMS", "").split(",") if x] or range(len(LC_FORMS))
+        for fname, pat, st in [LC_FORMS[i] for i in sel_forms]:
             for k, v in pat.items():
                 m.set_patch(k, v)
             if st:

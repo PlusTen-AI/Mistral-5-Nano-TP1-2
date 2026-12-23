@@ -1,0 +1,23 @@
+{
+  "doc": "gate.py --pf both: the floor of an on arm with a reference-changing prefill-rule patch (pf_rule.REF_CHANGE) = the last verified gate of the engine against its own reference, the other settings the same (boss 12-23). Per prompt, step A over all its dump positions: kl = KL(ref ‖ engine) mean, top1 = top-1 agreement at `positions` rows, nll_engine / nll_ref = the prompt's next-token NLL. A prompt not listed has no record: gate.py judges it against the off arm and says so.",
+  "floors": [
+    {
+      "patches": ["gdp_pf_chunk"],
+      "world": 2,
+      "source": "12-18 int gate (TP2, recurrence engine against m5n_ref.py --tp 2; results/runs/2026-12-18-m5n-build/int-gate-{short,doc_long}-int.txt — no ko_short in that gate)",
+      "prompts": {
+        "short": {"kl": 0.0421, "top1": 0.908, "positions": 65, "nll_engine": 6.330, "nll_ref": 6.272},
+        "doc_long": {"kl": 0.497, "top1": 0.786, "positions": 299, "nll_engine": 5.329, "nll_ref": 5.385}
+      }
+    },
+    {
+      "patches": ["gdp_pf_chunk"],
+      "world": 1,
+      "source": "12-19 world-1 gate (one GPU, recurrence engine against m5n_ref.py --tp 1; results/runs/2026-12-19-engine19/tp1-node/gate-tp1.txt — short and doc_long only)",
+      "prompts": {
+        "short": {"kl": 0.0721, "top1": 0.892, "positions": 65, "nll_engine": 6.204, "nll_ref": 6.182},
+        "doc_long": {"kl": 0.425, "top1": 0.799, "positions": 299, "nll_engine": 5.342, "nll_ref": 5.337}
+      }
+    }
+  ]
+}

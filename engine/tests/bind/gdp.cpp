@@ -26,7 +26,25 @@ struct Ptrs {  // device arrays for one call (graph-free tests: refilled per cal
   N::GdpRec** pp = nullptr;
   int* seq = nullptr;
   int* np = nullptr;
-  int cap = 0;
+  int* pos = nullptr;  // [rows] absolute positions (P2966's chunk grid)
+  int cap = 0, pcap = 0;
+  int* positions(const std::vector<int>& seq_start, const std::vector<int>& pos0, cudaStream_t s) {
+    const int B = int(seq_start.size()) - 1, M = seq_start[B];
+    if (pos0.empty()) return nullptr;
+    TORCH_CHECK(pos0.size() == size_t(B), "pos0: one a sequence");
+    if (M > pcap) {
+      CUDA_CHECK(cudaDeviceSynchronize());
+      cudaFree(pos);
+      pcap = std::max(M, 8192);
+      CUDA_CHECK(cudaMalloc(&pos, pcap * sizeof(int)));
+    }
+    std::vector<int> h(M);
+    for (int b = 0; b < B; b++)
+      for (int r = seq_start[b]; r < seq_start[b + 1]; r++) h[r] = pos0[b] + (r - seq_start[b]);
+    CUDA_CHECK(cudaMemcpyAsync(pos, h.data(), M * sizeof(int), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));  // (h is a host temporary)
+    return pos;
+  }
   void ensure(int n) {
     if (n <= cap) return;
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -95,17 +113,19 @@ void set_weights(torch::Tensor conv_w, torch::Tensor A_log, torch::Tensor dt_bia
   W.norm_w = reinterpret_cast<const bf16*>(w_norm.data_ptr());
 }
 
-// kind 0 dec, 1 prefill; blobs [N, state_bytes] uint8; sequence b uses slot slots[b]; seq_start host [B+1]
+// kind 0 dec, 1 prefill; blobs [N, state_bytes] uint8; sequence b uses slot slots[b]; seq_start host [B+1]; pos0: each
+// sequence's absolute first position (empty: 0 — the chunk grid of P2966 from the call's first row)
 void run(int kind, torch::Tensor y, torch::Tensor blobs, std::vector<int> slots, std::vector<int> seq_start,
-         torch::Tensor core, c10::optional<torch::Tensor> o) {
+         torch::Tensor core, c10::optional<torch::Tensor> o, std::vector<int> pos0) {
   const int B = int(slots.size()), M = int(y.size(0));
   TORCH_CHECK(seq_start.size() == size_t(B + 1) && seq_start[B] == M && core.size(0) == M, "seq_start / core");
   auto s = at::cuda::getCurrentCUDAStream().stream();
   D.ensure(B + 1);
   put_states(blobs, slots, D.st, D.sp, s);
   CUDA_CHECK(cudaMemcpyAsync(D.seq, seq_start.data(), (B + 1) * sizeof(int), cudaMemcpyHostToDevice, s));
+  const int* pos = D.positions(seq_start, pos0, s);
   N::gdp_forward(kind ? N::GdpKind::prefill : N::GdpKind::dec, W, make_in(y), B16(core), D.sp, D.seq, B, M, s,
-                 o ? B16(*o) : nullptr);
+                 o ? B16(*o) : nullptr, pos);
   CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
@@ -175,7 +195,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rec_bytes", &rbytes);
   m.def("set_weights", &set_weights);
   m.def("run", &run, py::arg("kind"), py::arg("y"), py::arg("blobs"), py::arg("slots"), py::arg("seq_start"),
-        py::arg("core"), py::arg("o") = py::none());
+        py::arg("core"), py::arg("o") = py::none(), py::arg("pos0") = std::vector<int>{});
   m.def("verify", &verify);
   m.def("commit", &commit);
   m.def("set_patch", [](const std::string& n, bool on) { N::patch::set(n, on); });

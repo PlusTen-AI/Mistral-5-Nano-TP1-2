@@ -220,14 +220,14 @@ void Engine::build_program() {
         } else if (ci_at(c)) {  // server.checkpoint_inside: the rows before the saved one, the state into the buffer,
           const int a = ci_row_ - c.r0;  // the rest (one sequence: its state is st[0])
           const int* ps = d_lss_ + 2 * kMaxLanes;
-          if (a) gdp_forward(GdpKind::prefill, B.g.core, in, core, st, ps, 1, a, c.s);
+          if (a) gdp_forward(GdpKind::prefill, B.g.core, in, core, st, ps, 1, a, c.s, nullptr, d_pos_ + c.r0);
           ci_copy(B.gi, c.s);
           gdp_forward(GdpKind::prefill, B.g.core, gdp_in(b.Y + size_t(ci_row_) * g_n_, g_n_, g_heads_),
-                      b.CORE + size_t(ci_row_) * g_core_, st, ps + 2, 1, c.n - a, c.s);
+                      b.CORE + size_t(ci_row_) * g_core_, st, ps + 2, 1, c.n - a, c.s, nullptr, d_pos_ + ci_row_);
         } else {
           const bool t = tapping(c);
           gdp_forward(prefill_ ? GdpKind::prefill : GdpKind::dec, B.g.core, in, core, st, q.ss, q.B, c.n, c.s,
-                      t ? R0(c, b.GO, g_core_) : nullptr);
+                      t ? R0(c, b.GO, g_core_) : nullptr, d_pos_ + c.r0);  // (pos: P2966's chunk grid)
           if (t) tap("gdp.o", c.layer, b.GO, g_core_ * 2, {g_heads_, kGdpDV}, 0, c.s);
         }
         if (tapping(c)) tap("gdp.y", c.layer, b.CORE, g_core_ * 2, {g_core_}, 0, c.s);
@@ -447,6 +447,7 @@ void Engine::build_program() {
                  kv_.at(BW(c.layer).di), out, dsa_ws_, prefill_, c.s);
       };
       o.coll.kind = PColl::kGather, o.coll.reads = {b.bPART}, o.coll.writes = {b.bPART2};
+      o.coll.xchg = patch::dsa_pf_xchg;  // (P2992: dsa.omerge, an SP op, reads PART2 alone — a row exchange)
       o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {
         Bufs& b = *b_;
         const long pr = 4096L * 4, lr = 16L * 4;
@@ -565,6 +566,7 @@ void Engine::build_program() {
         bf16* part = join() ? R0(c, b.SF, kSfJoin) + H : R0(c, b.RP, kMoeLatent);
         moe_experts(BW(c.layer).m.ex, msc_, R0(c, b.Z, kMoeLatent), kMoeLatent, R0(c, b.RID, kMoeTopK),
                     R0(c, b.RW, kMoeTopK), c.n, part, join() ? kSfJoin : kMoeLatent, c.s);
+        if (ecount_) moe_count_used(BW(c.layer).m.ex, msc_, ecnt_ + 2 * c.layer, c.s);  // (tests: expert_count)
       };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bRP, o.coll.off = patch::moe_join;
       v.push_back(o);

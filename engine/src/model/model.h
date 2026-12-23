@@ -208,6 +208,14 @@ class Engine {
   // .moe.lat / .moe.routed / .moe.shared, GDP .gdp.o / .gdp.y (both ranks' heads: a gather — a collective, both ranks
   // call taps()), DSA .dsa.o / .idx.nsel / .idx.topk, and embed / hidden
   void set_taps(const std::vector<int>& rows);
+  // tests (step_prof --experts, the verify step's byte floor; Flash's / DSV4.1's form): while on, every main-layer MoE
+  // call adds its used experts and their bytes on this rank (moe_count_used) to the block's counters and the step runs
+  // without its graph (a captured step has no count launch; the same kernels otherwise). expert_take: per block the mean
+  // distinct experts a step since the last take (then reset; a block without MoE: 0); expert_bytes: that take's mean
+  // bytes a step per block (this rank's)
+  void expert_count(bool on);
+  std::vector<double> expert_take(long* steps);
+  const std::vector<double>& expert_bytes() const { return ebytes_; }
   struct TapOut {
     std::string name;
     const void* d;
@@ -271,6 +279,11 @@ class Engine {
   // workspaces
   GemmWs gws_;
   MoeScratch* msc_ = nullptr;
+  // the expert-count probe (expert_count): [kBlocks][2] (experts, bytes) on the device, the steps counted, the last take
+  bool ecount_ = false;
+  unsigned long long* ecnt_ = nullptr;
+  long esteps_ = 0;
+  std::vector<double> ebytes_;
   void* dsa_ws_ = nullptr;
   void* idx_ws_ = nullptr;
   size_t idx_ws_bytes_ = 0;
