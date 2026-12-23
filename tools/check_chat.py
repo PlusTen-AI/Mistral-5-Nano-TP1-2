@@ -3,7 +3,7 @@
 check: run from an exported engine on a machine with mistral_common, opencv-python-headless, numpy, pillow, tokenizers
 < 1 — e.g. the plus tree's .venv; not part of the served image).
 
-    python3 tools/check_chat.py <folder with tekken.json> [render|parse|server …]
+    python3 tools/check_chat.py <folder with tekken.json> [render|parse|grammar|server …]
 
 render  a fixed set of conversations through the server's frame (chat.thinking_mode / normalize / Chat.render /
         encode_chat) = MistralTokenizer.encode_chat_completion(ChatCompletionRequest.from_openai(…)) ids: plain, several
@@ -13,6 +13,10 @@ render  a fixed set of conversations through the server's frame (chat.thinking_m
         the tokenizer on a text corpus (this repo's sources and docs) = Tekkenizer.encode
 parse   replies the encoder writes (thinking + two tool calls + text; text only; a call without tools) through Parser:
         one feed and token by token streamed — the original reasoning / content / calls back; argument typing
+grammar P808 tool_grammar (xgrammar; no mistral_common — also in the served image): the encoder's calls taken whole and
+        token by token under the masks (required, one call, named, auto from [TOOL_CALLS] to </s>), written replies
+        refused (an undeclared tool, a required parameter missing, a type / enum / pattern / $defs / order miss, no
+        [ARGS], text after the arguments, …), no special id inside a string value, a draft round's masks
 server  the HTTP front (server/app.py) + scheduler on the fake engine (engine/tests/fake_engine.py, its induction rule
         replays a reply placed in the prompt) with this model's Chat, Parser and media: chat, tools, thinking, off,
         an image (its tower rows staged into the [IMG] rows) — streamed and not
@@ -31,7 +35,7 @@ sys.path[:0] = [os.path.join(ROOT, "server"), os.path.join(ROOT, "engine", "test
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 MODEL_DIR = sys.argv[1]
-WANT = set(sys.argv[2:]) or {"render", "parse", "server"}
+WANT = set(sys.argv[2:]) or {"render", "parse", "grammar", "server"}
 FAIL = []
 
 
@@ -252,6 +256,158 @@ def scene_parse():
     check(not [e for e in ev if e[0].startswith("tool")], "tool_choice none: the calls are dropped")
 
 
+# ---- grammar ---------------------------------------------------------------------------------------------------------
+def scene_grammar():
+    """P808 tool_grammar: Chat.call_grammar / grammar_vocab through the common server/grammar.py (xgrammar; no
+    mistral_common — runs in the served image too). Calls the encoder renders (an assistant turn of a history) taken
+    whole (Matcher.accept) and token by token under each mask; written replies the grammar must refuse; the masks a
+    draft round sends (Matcher.rows) = the masks token by token."""
+    import grammar
+    if grammar.xgr is None:
+        check(False, f"grammar: xgrammar is not importable ({grammar.WHY})")
+        return
+    g = grammar.Guide(CH, 262144)
+    W = {"type": "function", "function": {"name": "get_weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"},
+                                         "unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["city"]}}}
+    F = {"type": "function", "function": {"name": "write_file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string", "pattern": "^[a-z]+\\.md$"},
+                                         "content": {"type": "string"}}, "required": ["path", "content"]}}}
+    P = {"type": "function", "function": {"name": "plan", "strict": True, "parameters": {
+        "type": "object", "$defs": {"step": {"type": "object", "properties": {"n": {"type": "integer"}},
+                                             "required": ["n"], "additionalProperties": False}},
+        "properties": {"steps": {"type": "array", "items": {"$ref": "#/$defs/step"}}}, "required": ["steps"]}}}
+    N = {"type": "function", "function": {"name": "now"}}
+    tools = [W, F, P, N]
+    eos, call, args = next(iter(CH.eos)), CH.call, CH.args
+
+    def encoder_ids(calls):
+        """the encoder's assistant turn with these calls (a history: user, assistant, the results): from its first
+        [TOOL_CALLS] to its </s>"""
+        cs = [{"id": f"c{i:08d}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+              for i, (n, a) in enumerate(calls)]
+        msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": cs}] + \
+            [{"role": "tool", "tool_call_id": c["id"], "content": "ok"} for c in cs]
+        rd = CH.render(frame.normalize_messages(msgs), frame.normalize_tools(tools), True, CM.EFFORT_DEFAULT, {}, True)
+        ids = list(CH.encode_chat(rd))
+        k = ids.index(call)
+        return ids[k:ids.index(eos, k) + 1]
+
+    def written(*cs, end=True):
+        """a reply as the model would draw it: (name, the arguments' text) a call, [TOOL_CALLS] / [ARGS] their ids"""
+        out = []
+        for n, a in cs:
+            out += [call] + CH.encode_text(n) + [args] + CH.encode_text(a)
+        return out + ([eos] if end else [])
+
+    def bit(mask, t):
+        w = mask[4 * (t >> 5):4 * (t >> 5) + 4]
+        return bool((int.from_bytes(w, "little") >> (t & 31)) & 1)
+
+    def takes(m, ids):
+        """token by token, each under the mask before it → −1 (all taken) or the first refused index"""
+        for i, t in enumerate(ids):
+            if not bit(m.mask(), t) or not m.m.accept_token(int(t)):
+                return i
+        return -1
+
+    def required(ids, named=None, one=False):
+        """→ (token by token, whole) — −1 / True when the reply fits up to its end and the grammar is done there"""
+        force = CH.force_ids(named)
+        if ids[:len(force)] != force:
+            return "force", False
+        m1, m2 = g.matcher(tools, named, one, force), g.matcher(tools, named, one, force)
+        r = takes(m1, ids[len(force):])
+        whole = m2.accept(ids[len(force):]) and m2.done
+        return (r if r >= 0 or m1.m.is_terminated() else "open"), whole
+
+    def auto(ids):
+        a = g.arm(tools)
+        if a.trig != call or a.end != eos or not a.outside_thinking:
+            return "arm"
+        m = a.new()
+        r = takes(m, ids[ids.index(call) + 1:])
+        return r if r >= 0 else ("done" if m.m.is_terminated() else "open")
+
+    good = [("get_weather", {"city": "Séoul", "days": 3}), ("write_file", {"path": "a.md", "content": "x\n\"y\""}),
+            ("now", {}), ("plan", {"steps": [{"n": 1}, {"n": 2}]}), ("get_weather", {"city": "Busan", "unit": "f"})]
+    ids = encoder_ids(good)
+    check(ids[0] == call and ids[-1] == eos and ids.count(call) == 5 and ids.count(args) == 5,
+          f"grammar: the encoder's turn = 5 × ([TOOL_CALLS] name [ARGS] JSON) </s> ({CH.decode(ids[:12], False)!r}…)")
+    check(required(ids) == (-1, True), f"grammar required: the encoder's five calls, token by token and whole "
+                                       f"{required(ids)}")
+    check(required(encoder_ids(good[:1]), one=True) == (-1, True), "grammar required, one call: taken")
+    r = required(ids, one=True)
+    check(r[0] not in (-1, "force", "open") and not r[1], f"grammar required, one call: a second call refused {r}")
+    check(required(encoder_ids([good[1]]), named="write_file") == (-1, True), "grammar named write_file: taken")
+    check(required(encoder_ids([good[0]]), named="write_file")[0] == "force",
+          "grammar named write_file: another tool's opening is not its forced opening")
+    check(auto(ids) == "done", "grammar auto (call_trigger [TOOL_CALLS] → </s>, outside the thinking): five calls taken")
+    # refused (each must stop before the end)
+    bad = [
+        ("an undeclared tool", written(("rm_rf", '{"p": "/"}'))),
+        ("a required parameter missing", written(("get_weather", '{"days": 3}'))),
+        ("an integer as text", written(("get_weather", '{"city": "S", "days": "three"}'))),
+        ("an enum value outside", written(("get_weather", '{"city": "S", "unit": "k"}'))),
+        ("a pattern missed", written(("write_file", '{"path": "A.txt", "content": "x"}'))),
+        ("$defs: a step without n", written(("plan", '{"steps": [{"m": 1}]}'))),
+        ("schema order", written(("get_weather", '{"days": 3, "city": "S"}'))),
+        ("a property not in the schema", written(("plan", '{"steps": [], "x": 1}'))),
+        ("no [ARGS] (the name, then the arguments)", [call] + CH.encode_text('get_weather{"city": "S"}') + [eos]),
+        ("text after the arguments", written(("get_weather", '{"city": "S"} ok'))),
+        ("arguments not an object", written(("now", "[]"))),
+        ("[ARGS] spelled in letters", [call] + CH.encode_text('get_weather[ARGS]{"city": "S"}') + [eos]),
+    ]
+    for name, s in bad:
+        r = required(s)
+        check(r[0] not in (-1, "force", "open") and not r[1], f"grammar refused: {name} (at token {r[0]})")
+    free = written(("get_weather", '{"anything": [1, {"a": null}]}'), ("now", '{"x": 1}'))
+    check(auto(free) == "done", "grammar auto, not strict: any JSON object taken")
+    check(auto(written(("get_weather", "[1]"))) not in ("done", "open"), "grammar auto: arguments not an object refused")
+    check(auto(written(("plan", '{"steps": [{"m": 1}]}'))) not in ("done", "open"), "grammar auto, strict: its schema binds")
+    check(auto(written(("rm_rf", "{}"))) not in ("done", "open"), "grammar auto: an undeclared tool refused")
+    # inside a string value: no special id (</s>, [TOOL_CALLS], [ARGS], [THINK], [/THINK]) — text tokens only
+    m = g.matcher(tools, "write_file", True, CH.force_ids("write_file"))
+    ok = m.accept(CH.encode_text('{"path": "a.md", "content": "ab'))
+    mk = m.mask()
+    inside = [bit(mk, t) for t in (eos, call, args, CH.think, CH.think_end)]
+    check(ok and inside == [False] * 5 and bit(mk, CH.encode_text("c")[0]),
+          f"grammar in a string value: </s> / [TOOL_CALLS] / [ARGS] / [THINK] / [/THINK] refused {inside}, text taken")
+    # a draft round's masks (Matcher.rows: row j after the first j drafts) = the masks token by token; the matcher
+    # left where it was
+    force = CH.force_ids()
+    body = encoder_ids(good[:2])[len(force):]
+    m1, m2 = g.matcher(tools, None, False, force), g.matcher(tools, None, False, force)
+    rows = m1.rows(body[:4])
+    seq = []
+    for t in body[:4]:
+        seq.append(m2.mask())
+        m2.m.accept_token(int(t))
+    seq.append(m2.mask())
+    check(rows == seq and m1.mask() == seq[0], f"grammar draft round: {len(rows)} row masks = token by token, rolled back")
+    rows = m1.rows(body[:2] + [CH.think] + body[3:5])
+    check(len(rows) == 3, f"grammar draft round: masks end at the first draft the grammar refuses ({len(rows)} rows)")
+    # the end: after the last call's arguments only </s> or another [TOOL_CALLS] (required); one call: </s> only
+    m = g.matcher(tools, None, False, force)
+    m.accept(body[:body.index(call, 1)] if call in body[1:] else body[:-1])
+    mk = m.mask()
+    m1 = g.matcher(tools, None, True, force)
+    m1.accept(encoder_ids(good[:1])[len(force):-1])
+    mk1 = m1.mask()
+    check(bit(mk, eos) and bit(mk, call) and not bit(mk, args) and sum(bin(w).count("1") for w in
+                                                                         memoryview(mk).cast("I")) == 2
+          and bit(mk1, eos) and not bit(mk1, call),
+          "grammar after a call's arguments: </s> or [TOOL_CALLS] only (one call: </s> only)")
+    t0 = time.time()
+    m = g.matcher(tools, "write_file", True, CH.force_ids("write_file"))
+    long = CH.encode_text(json.dumps({"path": "a.md", "content": "def f(x):\n    return x * 2  # ünïcode\n" * 200}))
+    for t in long:
+        m.mask()
+        m.m.accept_token(int(t))
+    dt = (time.time() - t0) * 1e3 / len(long)
+    check(m.mask() is not None, f"grammar cost: mask + accept {dt:.3f} ms a token ({len(long)} tokens, this machine)")
+
+
 # ---- server ----------------------------------------------------------------------------------------------------------
 def scene_server():
     import fake_engine
@@ -384,7 +540,7 @@ def scene_server():
 
 
 if __name__ == "__main__":
-    for name in ("render", "parse", "server"):
+    for name in ("render", "parse", "grammar", "server"):
         if name in WANT:
             print(f"[{name}]")
             globals()[f"scene_{name}"]()

@@ -38,6 +38,9 @@ This product includes code ported from or written after:
     mxfp8_quantize (quantization_cute_dsl_utils.py float_to_ue8m0_fast) and the non-gated ClampedRelu2 FC1 epilogue of
     the swap-AB CuTe MoE (fused_moe/cute_dsl/blackwell/moe_swap_ab_kernel.py) — engine/src/kernels/expert/lat_a8.cuh.
 
+The image installs xgrammar 0.2.9 (https://github.com/mlc-ai/xgrammar, Apache-2.0) for the tool-call grammar (P808,
+server/grammar.py); it is not part of this repository.
+
 The model's math (docs/model.md) and the reference forward (tools/ref/m5n_ref.py) are written from Mistral's vLLM fork @
 16916ca8 (vllm/models/mistral/mistral_large5/nvidia/, Apache-2.0), cross-checked with upstream vLLM @ 9c57e68c97
 (vllm/models/nemotron_shortcut, Apache-2.0).

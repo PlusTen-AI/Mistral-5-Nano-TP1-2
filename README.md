@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -70,7 +70,8 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 - **Room to spare.** 63 GB of weights leave a shared KV pool of about 20 million tokens on two Sparks — 16 agents at
   once — and about 5.6 million on one — 8 at once — each up to the full 1M context.
 - **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
-  and reasoning parsed on the stream, reasoning efforts mapped onto the model's low / high / max.
+  held to the tool's schema by a grammar and parsed with the reasoning on the stream, reasoning efforts mapped onto the
+  model's low / high / max.
 - **One command.** `./start.sh` (two Sparks) or `./start-tp1.sh` (one) builds one Docker image, finds the cable when
   there are two and starts the server; `./stop.sh` stops whichever runs and leaves nothing behind. Nothing is
   installed on the hosts.
