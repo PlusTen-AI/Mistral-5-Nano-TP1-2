@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.6 — 2026-12-25
+- common: 12-25 prefill work: fp32 reduce-scatter, the mHC library's fp32 input, the EXL3 prefill rule at more shapes, grouped prompt calls — all off by default, outputs unchanged; with common 1.6.31–1.6.32 (FITQ library, vision split, ablit hooks — unused unless the engine names them)
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.5 — 2026-12-24
 - prefill, the DeltaProduct core in the official arithmetic (P2966 `gdp_pf_chunk`, default on): cuDNN Frost's chunked form, the fork's Blackwell server prefill (64-update chunks and 64-token blocks, bf16 q̂ / k̂ / M / T⁻¹ / A / S / Y / U operands with fp32 sums and state; the common `kernels/delta/delta_pfc.cuh` on mma.sync, a head on four CTAs) in place of the fp32 recurrence form — the prefill logits change (decode, verify and drafts keep the fp32 recurrence), the reference forward follows it (`--gdp-pf frost`); the chunk grid starts at the sequence's position 0, so prefill cuts and prefix checkpoints sit on a 64-token grid (`CKPT_ALIGN` 64; a restored prefix runs the chunks a fresh read runs); the stage hashes in `golden/golden.json` and `golden-tp1.json` are made again with it, the correctness gate judges prefill by the KL against its own last verified gate
 - prefill speed, the same bits: P2981 `moe_pf_dn` (the routed experts' down tile sums the rows in its epilogue), P2975 `idx_pf_csel2` (the indexer's top-2048 select over a sampled bound, `kernels/idxsel`), P2992 `dsa_pf_xchg` (the DSA attention's partials as a row exchange, half the bytes on the link); at TP2 the 8,192-row prefill chunk at a prompt's start 964 → 934 ms (with P2966), the chunk at position 131,072 1,052 ms
