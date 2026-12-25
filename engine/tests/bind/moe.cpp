@@ -15,6 +15,7 @@ void moe_test_ref_a8(const uint8_t* aq, const uint8_t* as, int R, const uint8_t*
                      float* y, cudaStream_t s);
 void moe_test_ref_act_q(const float* u, int R, int I, uint8_t* hq, uint8_t* hs, cudaStream_t s);
 void moe_test_ref_act(const float* u, size_t n, float* h, cudaStream_t s);
+void moe_test_sector(const uint8_t* src, int ctas, int per, int P, int Q, uint32_t* sink, cudaStream_t s);
 }  // namespace PLUS_NS
 
 namespace {
@@ -26,21 +27,24 @@ void chk(const torch::Tensor& t, at::ScalarType d, bool cuda = true) {
 template <class T>
 T* hp(int64_t h) { return reinterpret_cast<T*>(h); }
 
-int64_t experts_new() { return reinterpret_cast<int64_t>(n::moe_alloc()); }  // the scale form by P1200 now
+int64_t experts_new(int hidden) { return reinterpret_cast<int64_t>(n::moe_alloc(hidden)); }  // P1200 / P2728 now
 void experts_free(int64_t h) { n::moe_free(hp<n::MoeExperts>(h)); }
 int64_t experts_finish(int64_t h) { return n::moe_finish(hp<n::MoeExperts>(h), "test"); }  // bit 0 / 1: w1 / w2 compact
 void patch_set(const std::string& name, bool on) { n::patch::set(name, on); }
 bool patch_on(const std::string& name) { return n::patch::on(name); }
-// this rank's slices (CPU uint8): w1 [2048, 384], s1 [2048, 24], w2 [768, 1024], s2 [768, 64]
+// this rank's slices (CPU uint8): w1 [2048, 384], s1 [2048, 24], w2 [768, 1024], s2 [768, 64] (the experts' hidden 4096,
+// world 1: w1 [4096, 384], s1 [4096, 24], w2 [768, 2048], s2 [768, 128])
 void expert_put(int64_t h, int e, torch::Tensor w1, torch::Tensor s1, torch::Tensor w2, torch::Tensor s2) {
   for (auto* t : {&w1, &s1, &w2, &s2}) chk(*t, torch::kUInt8, false);
-  TORCH_CHECK(w1.size(0) == n::kMoeHiddenR && w1.size(1) == n::kMoeLatent / 2 && s1.size(1) == n::kMoeLatent / 32 &&
-                  w2.size(0) == n::kMoeLatent && w2.size(1) == n::kMoeHiddenR / 2 && s2.size(1) == n::kMoeHiddenR / 32,
+  const int64_t hid = w1.size(0);
+  TORCH_CHECK((hid == n::kMoeHiddenR || hid == n::kMoeHidden) && w1.size(1) == n::kMoeLatent / 2 &&
+                  s1.size(0) == hid && s1.size(1) == n::kMoeLatent / 32 && w2.size(0) == n::kMoeLatent &&
+                  w2.size(1) == hid / 2 && s2.size(1) == hid / 32,
               "slice shapes");
   n::moe_expert_put(hp<n::MoeExperts>(h), e, w1.data_ptr<uint8_t>(), s1.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(),
                     s2.data_ptr<uint8_t>());
 }
-int64_t scratch_new(int rows) { return reinterpret_cast<int64_t>(n::moe_scratch(rows)); }
+int64_t scratch_new(int rows, int hidden) { return reinterpret_cast<int64_t>(n::moe_scratch(rows, hidden)); }
 void scratch_free(int64_t h) { n::moe_scratch_free(hp<n::MoeScratch>(h)); }
 int64_t scratch_bytes(int rows) { return int64_t(n::moe_scratch_bytes(rows)); }
 
@@ -120,6 +124,16 @@ torch::Tensor ref_act(torch::Tensor u) {
   n::moe_test_ref_act(u.data_ptr<float>(), size_t(u.numel()), h.data_ptr<float>(), st());
   return h;
 }
+// P2728 diagnosis: the sector-read probe over buf (uint8, ctas · per · 32 bytes); fetch granularity limit (0: leave)
+void sector(torch::Tensor buf, int ctas, int per, int P, int Q, torch::Tensor sink) {
+  n::moe_test_sector(buf.data_ptr<uint8_t>(), ctas, per, P, Q, reinterpret_cast<uint32_t*>(sink.data_ptr()), st());
+}
+int64_t fetch_gran(int64_t v) {
+  size_t cur = 0;
+  cudaDeviceGetLimit(&cur, cudaLimitMaxL2FetchGranularity);
+  if (v > 0) cudaDeviceSetLimit(cudaLimitMaxL2FetchGranularity, size_t(v));
+  return int64_t(cur);
+}
 torch::Tensor latent_norm(torch::Tensor r, torch::Tensor w) {
   chk(r, torch::kBFloat16), chk(w, torch::kBFloat16);
   auto out = torch::empty_like(r);
@@ -131,13 +145,13 @@ torch::Tensor latent_norm(torch::Tensor r, torch::Tensor w) {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("experts_new", &experts_new);
+  m.def("experts_new", &experts_new, py::arg("hidden") = int(n::kMoeHiddenR));
   m.def("experts_free", &experts_free);
   m.def("experts_finish", &experts_finish);
   m.def("patch_set", &patch_set);
   m.def("patch_on", &patch_on);
   m.def("expert_put", &expert_put);
-  m.def("scratch_new", &scratch_new);
+  m.def("scratch_new", &scratch_new, py::arg("rows"), py::arg("hidden") = int(n::kMoeHiddenR));
   m.def("scratch_free", &scratch_free);
   m.def("scratch_bytes", &scratch_bytes);
   m.def("route", &route);
@@ -149,4 +163,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ref_act_q", &ref_act_q);
   m.def("ref_act", &ref_act);
   m.def("latent_norm", &latent_norm);
+  m.def("sector", &sector);
+  m.def("fetch_gran", &fetch_gran);
 }

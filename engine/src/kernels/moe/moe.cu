@@ -1,6 +1,7 @@
 // moe.cu — Mistral 5 Nano's routed latent MoE (contract: moe.h): the routing (the fork's Triton routing kernel's
 // arithmetic on moe_common's topk_blocked<16, 10>), the experts (kernels/expert/lat_a8.cuh: Shape<512, 10, 768, 2048>,
-// CRelu2Fi<16>; P2980 its prefill tiles, P2981 their down + combine, P1200 its compact scales) and the latent RMSNorm.
+// CRelu2Fi<16>; P2980 its prefill tiles, P2981 their down + combine, P1200 its compact scales, P2728 w2 per neuron —
+// the decode down reads only the neurons live on some pair of its expert) and the latent RMSNorm.
 // World 1: the experts at Shape<512, 10, 768, 4096> (S1: the whole hidden; the same templates) — an expert set and a
 // scratch carry their hidden, every call takes the shape it was made with (the device layouts' pointers are the same
 // struct: whole_t() views them).
@@ -38,9 +39,11 @@ struct MoeScratch {
   expert::lata8::Scratch<S> sc;
   expert::lata8::pf::Scratch<S> ps;      // P2980: the tile list
   expert::lata8::pf::DnScratch<S> ds;    // P2981: pair slots, running sums, chain states
-  expert::lata8::Scratch<S1> sc1;        // (hidden kMoeHidden: these three instead)
+  expert::lata8::KScratch<S> ks;         // P2728: the used experts' live masks
+  expert::lata8::Scratch<S1> sc1;        // (hidden kMoeHidden: these four instead)
   expert::lata8::pf::Scratch<S1> ps1;
   expert::lata8::pf::DnScratch<S1> ds1;
+  expert::lata8::KScratch<S1> ks1;
   uint8_t *zq = nullptr, *zs = nullptr;  // [max_rows][768], [max_rows][kLs]
   void* base = nullptr;
   int max_rows = 0, last_m = 0, hidden = kMoeHiddenR;
@@ -49,7 +52,7 @@ struct MoeScratch {
 namespace {
 expert::lata8::Experts<S1> whole_t(const expert::lata8::Experts<S>& d) {  // the same device arrays, S1's shape
   expert::lata8::Experts<S1> e;
-  e.up = d.up, e.ups = d.ups, e.dn = d.dn, e.dns = d.dns, e.upc = d.upc, e.dnc = d.dnc;
+  e.up = d.up, e.ups = d.ups, e.dn = d.dn, e.dns = d.dns, e.upc = d.upc, e.dnc = d.dnc, e.dk = d.dk;
   return e;
 }
 template <class SS>
@@ -73,6 +76,7 @@ void put_t(MoeExperts* E, int e, const uint8_t* w1, const uint8_t* s1, const uin
   std::vector<uint2> up(SS::kUpWords), dn(SS::kDnWords);
   std::vector<uint8_t> ups(SS::kUpScales), dns(SS::kDnScales);
   expert::lata8::pack_expert<SS>(w1, s1, w2, s2, up.data(), ups.data(), dn.data(), dns.data());
+  if (E->d.dk) expert::lata8::pack_dn_k<SS>(w2, reinterpret_cast<uint8_t*>(dn.data()));  // P2728: w2 per neuron
   CUDA_CHECK(cudaMemcpy(E->d.up + size_t(e) * SS::kUpWords, up.data(), SS::kUpWords * 8, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(E->d.dn + size_t(e) * SS::kDnWords, dn.data(), SS::kDnWords * 8, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(E->d.ups + size_t(e) * SS::kUpScales, ups.data(), SS::kUpScales, cudaMemcpyHostToDevice));
@@ -99,6 +103,7 @@ MoeExperts* moe_alloc(int hidden) {
   auto* E = new MoeExperts;
   E->hidden = hidden;
   E->cs = patch::on(patch::moe_scale4);
+  E->d.dk = patch::on(patch::moe_w2_skip);  // P2728: w2's layout (load time)
   if (hidden == kMoeHidden) alloc_t<S1>(E);
   else alloc_t<S>(E);
   return E;
@@ -138,11 +143,12 @@ namespace {
 template <class SS>
 size_t scratch_bytes_t(int max_rows) {
   return expert::lata8::Scratch<SS>::bytes(max_rows) + expert::lata8::pf::Scratch<SS>::bytes(max_rows) +
-         expert::lata8::pf::DnScratch<SS>::bytes(max_rows) + size_t(max_rows) * (SS::L + SS::kLs) + 64;
+         expert::lata8::pf::DnScratch<SS>::bytes(max_rows) + expert::lata8::KScratch<SS>::bytes() +
+         size_t(max_rows) * (SS::L + SS::kLs) + 64;
 }
 template <class SS>
 void carve_t(MoeScratch* s, expert::lata8::Scratch<SS>& sc, expert::lata8::pf::Scratch<SS>& ps,
-             expert::lata8::pf::DnScratch<SS>& ds) {
+             expert::lata8::pf::DnScratch<SS>& ds, expert::lata8::KScratch<SS>& ks) {
   const int max_rows = s->max_rows;
   sc.carve(s->base, max_rows);
   auto* p = static_cast<uint8_t*>(s->base) + expert::lata8::Scratch<SS>::bytes(max_rows);
@@ -151,6 +157,8 @@ void carve_t(MoeScratch* s, expert::lata8::Scratch<SS>& sc, expert::lata8::pf::S
   ds.carve(p, max_rows);  // (P2981's chain states start at 0: zeroed once here, every call leaves them 0)
   CUDA_CHECK(cudaMemset(ds.cst, 0, expert::lata8::pf::DnScratch<SS>::cst_bytes(max_rows)));
   p += expert::lata8::pf::DnScratch<SS>::bytes(max_rows);
+  ks.carve(p);  // (P2728: a used expert's words written by the decode up before its down reads them)
+  p += expert::lata8::KScratch<SS>::bytes();
   s->zq = p;
   s->zs = p + size_t(max_rows) * SS::L;  // L = 768: 16-B aligned rows and planes
 }
@@ -168,8 +176,8 @@ MoeScratch* moe_scratch(int max_rows, int hidden) {
   auto* s = new MoeScratch;
   s->max_rows = max_rows, s->hidden = hidden;
   CUDA_CHECK(cudaMalloc(&s->base, moe_scratch_bytes(max_rows, hidden)));
-  if (hidden == kMoeHidden) carve_t<S1>(s, s->sc1, s->ps1, s->ds1);
-  else carve_t<S>(s, s->sc, s->ps, s->ds);
+  if (hidden == kMoeHidden) carve_t<S1>(s, s->sc1, s->ps1, s->ds1, s->ks1);
+  else carve_t<S>(s, s->sc, s->ps, s->ds, s->ks);
   return s;
 }
 void moe_scratch_free(MoeScratch* s) {
@@ -282,11 +290,14 @@ namespace {
 template <class SS, class OutT>
 void run_shape(const expert::lata8::Experts<SS>& d, const expert::lata8::Scratch<SS>& c,
                const expert::lata8::pf::Scratch<SS>& ps, const expert::lata8::pf::DnScratch<SS>& ds,
-               const MoeScratch* sc, const int* ids, const float* w, int M, OutT* part, int ld, cudaStream_t s) {
+               const expert::lata8::KScratch<SS>& ks, const MoeScratch* sc, const int* ids, const float* w, int M,
+               OutT* part, int ld, cudaStream_t s) {
   if (M > 64 && patch::on(patch::moe_pf) && patch::on(patch::moe_pf_dn))
     expert::lata8::pf::run_dn<SS, Act>(d, c, ps, ds, sc->zq, sc->zs, ids, w, M, part, ld, s);
   else if (M > 64 && patch::on(patch::moe_pf))
     expert::lata8::pf::run<SS, Act>(d, c, ps, sc->zq, sc->zs, ids, w, M, part, ld, s);
+  else if (d.dk)  // P2728: w2 per neuron (the layout the experts were uploaded in)
+    expert::lata8::run_k<SS, Act>(d, c, ks, sc->zq, sc->zs, ids, w, M, part, ld, s);
   else
     expert::lata8::run<SS, Act>(d, c, sc->zq, sc->zs, ids, w, M, part, ld, s);
 }
@@ -296,8 +307,10 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   if (M <= 0) return;
   if (E->hidden != sc->hidden) qlog::fail("moe", "experts of hidden %d, scratch of %d", E->hidden, sc->hidden);
   moe_act_rows(sc, z, ldz, M, s);
-  if (E->hidden == kMoeHidden) run_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc->ds1, sc, ids, w, M, part, ld, s);
-  else run_shape<S>(E->d, sc->sc, sc->ps, sc->ds, sc, ids, w, M, part, ld, s);
+  if (E->hidden == kMoeHidden)
+    run_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc->ds1, sc->ks1, sc, ids, w, M, part, ld, s);
+  else
+    run_shape<S>(E->d, sc->sc, sc->ps, sc->ds, sc->ks, sc, ids, w, M, part, ld, s);
   CUDA_CHECK(cudaGetLastError());
   sc->last_m = M;
 }

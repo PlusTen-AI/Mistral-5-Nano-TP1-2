@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.7 — 2026-12-25
+- decode, the routed experts' down projection (P2728 `moe_w2_skip`, default on): w2 stored a neuron at a time (64-byte units, the same bytes, one copy) and a neuron whose ReLU² output is 0 for every row the expert takes in the step is not read — 79–87 % of them in real decode; the same bits (prefill reads the new layout with the base's sums, not slower); a verify step at TP2 22.88 → 20.87 ms (one agent) and 36.26 → 30.40 ms (four at once), at TP1 38.45 → 34.78 and 58.70 → 49.03 ms
+- speed (`server/bench_lite.py --std`, one pair and one Spark alone, 2026-12-25): decode code at TP2 93.8 tok/s one agent · 260.3 four at once (1.1.5: 90.0 · 233.6), at TP1 59.5 · 163.0 (50.9 · 140.5); prefill unchanged (TP2 64K 8,007 tok/s, TP1 5,210)
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.6 — 2026-12-25
 - common: 12-25 prefill work: fp32 reduce-scatter, the mHC library's fp32 input, the EXL3 prefill rule at more shapes, grouped prompt calls — all off by default, outputs unchanged; with common 1.6.31–1.6.32 (FITQ library, vision split, ablit hooks — unused unless the engine names them)
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

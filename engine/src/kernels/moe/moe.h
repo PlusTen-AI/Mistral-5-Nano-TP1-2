@@ -37,6 +37,9 @@ constexpr float kMoeNormEps = 1e-5f;         // norm_eps
 // (lat_a8.cuh "compact scales") when every row of that matrix (w1 or w2 of the layer, this rank) spans ≤ 3 scale values,
 // else its byte form (logged) — every kernel expands them to the same byte: same bits. w1: 49,152 → 14,336 B an expert
 // (1,671,168 → 1,636,352, −2.08 %); w2 (36,096 B less) rarely fits this checkpoint (layer 5: rows span up to 11 / 31).
+// P2728 moe_w2_skip (read at moe_alloc): w2's codes per neuron (lat_a8.cuh KL: [6 blocks of 128 latent rows][hidden][64
+// B], the same bytes, one copy) — the decode up writes each used expert's live mask, the decode down reads only the
+// neurons whose h byte is not ±0 on some pair of the expert (lat_a8 run_k); the prefill tiles read the same layout.
 struct MoeExperts;
 MoeExperts* moe_alloc(int hidden = kMoeHiddenR);  // hidden: this rank's expert hidden (kMoeHiddenR | kMoeHidden)
 size_t moe_expert_bytes(int hidden = kMoeHiddenR);  // device bytes a layer (this rank; P1200 on: the compact form's)
@@ -55,7 +58,8 @@ void moe_free(MoeExperts* E);
 
 // ---- scratch for M ≤ max_rows (one per engine, calls stream-ordered; reserved at start) --------------------------
 struct MoeScratch;
-// 8192 rows: ~0.44 GB (y fp32 [P][768] 0.25 GB, h MXFP8 [P][2048 + 64] 0.17 GB, P2980's tile list 15 KB); hidden 4096:
+// 8192 rows: ~0.44 GB (y fp32 [P][768] 0.25 GB, h MXFP8 [P][2048 + 64] 0.17 GB, P2980's tile list 15 KB, P2728's live
+// masks 128 KB — 256 KB at hidden 4096); hidden 4096:
 // h [P][4096 + 128] 0.35 GB
 size_t moe_scratch_bytes(int max_rows, int hidden = kMoeHiddenR);
 MoeScratch* moe_scratch(int max_rows, int hidden = kMoeHiddenR);  // (the experts it serves have the same hidden)

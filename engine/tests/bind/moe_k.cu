@@ -77,8 +77,30 @@ __global__ void k_ref_chain(const uint8_t* __restrict__ aq, const uint8_t* __res
     y[size_t(col) * N + 16 * tile + g + 8] = acc[2 + c];
   }
 }
+// sector-read probe (P2728 diagnosis): CTA c reads units [c·per, (c + 1)·per) of 32 B — those with (u % P) < Q — by
+// cp.async 2 × 16 B into a shared ring (the read-only pattern of k_down_k's live units), 128 threads, 4 groups in flight
+__global__ void __launch_bounds__(128) k_sector(const uint8_t* __restrict__ src, int per, int P, int Q, uint32_t* sink) {
+  __shared__ __align__(16) uint8_t ring[4][128 * 32];
+  const size_t u0 = size_t(blockIdx.x) * per;
+  int it = 0;
+  for (int b = 0; b < per; b += 128, it++) {
+    const int u = b + threadIdx.x;
+    if (u < per && int((u0 + u) % P) < Q) {
+      uint8_t* d = ring[it & 3] + threadIdx.x * 32;
+      gk::cp16(d, src + (u0 + u) * 32, true), gk::cp16(d + 16, src + (u0 + u) * 32 + 16, true);
+    }
+    gk::cp_commit();
+    gk::cp_wait<3>();
+  }
+  gk::cp_wait<0>();
+  __syncthreads();
+  if (threadIdx.x == 0 && ring[0][0] == 0x5A && ring[1][1] == 0xA5) sink[blockIdx.x] = 1;
+}
 }  // namespace
 
+void moe_test_sector(const uint8_t* src, int ctas, int per, int P, int Q, uint32_t* sink, cudaStream_t s) {
+  k_sector<<<ctas, 128, 0, s>>>(src, per, P, Q, sink);
+}
 void moe_test_route_ref(const float* lg, const float* bias, int M, int* ids, float* w, cudaStream_t s) {
   k_route_ref<<<cdiv(M, 64), 64, 0, s>>>(lg, bias, M, ids, w);
 }
