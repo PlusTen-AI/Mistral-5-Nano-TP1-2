@@ -16,12 +16,16 @@ fp32 (the router / down GEMMs are kernels/linear's, not tested here). Checks per
   norm      latent RMSNorm768 of bf16(bf16(p0) + bf16(p1)) against torch's (vLLM rms_norm form): ≥ 99 % equal, ≤ 1 ulp
 --ab (instead of the checks above; rows default 4,16,96,8192): the patches' arms against the base on the same inputs, both
 ranks' slices — P2980 moe_pf (M > 64: lat_a8 pf tiles), P2981 moe_pf_dn (with P2980: the combine in the down tiles; its
-scratch y is the park buffer — h compared, not y) and P1200 moe_scale4 (the compact scales: a second upload of the
-layer with the patch on at moe_alloc): part fp32 / bf16 bitwise the base's (and at M > 64 the scratch's h / y), then
+scratch y is the park buffer — h compared, not y), P1200 moe_scale4 (the compact scales: a second upload of the
+layer with the patch on at moe_alloc) and P2728 moe_w2_skip (w2 per neuron, the decode down reading the live neurons
+only: a third upload with it on — decode tiles, M > 64 on the base tiles / P2980 / P2981; the synthetic w2 compact
+scales too; each row of an M-row call against the same row called alone, M 1; world 1: the whole hidden, 4096, its
+own uploads P1200 / P1200 + P2728 and scratch): part fp32 / bf16 bitwise the base's (and at M > 64 the scratch's h / y), then
 µs a call (rank 0, CUDA events, median of --reps timed calls after 2 warm ones, a 64 MiB write before each call so the
 experts' weights come from DRAM as in a step), and the layer's scale spans (rows > 3: P1200 keeps the byte form).
 Exit 1 on any failure."""
 import argparse
+import collections
 import json
 import os
 import sys
@@ -40,6 +44,12 @@ ap.add_argument("--layer", default="layers.5.")
 ap.add_argument("--rows", default="")
 ap.add_argument("--ab", action="store_true", help="P2980 / P1200 against the base: bits + µs")
 ap.add_argument("--reps", type=int, default=0, help="--ab: timed calls (default 50 for M ≤ 64, 15 above)")
+ap.add_argument("--w2diag", action="store_true", help="--ab, P2728 diagnosis only: a sector-read probe (32-B units at "
+                "patterns, L2 fetch granularity limits), then rank 0 P1200 vs P2728 + P1200 at --rows: µs a call, µs by kernel, "
+                "the inputs' union-dead w2 neurons")
+ap.add_argument("--sector", action="store_true", help="--w2diag: the sector-read probe first")
+ap.add_argument("--w1pf", action="store_true", help="--ab, world 1 only (hidden 4096): P1200 vs P2728 + P1200 under the "
+                "serving prefill tiles (P2980 + P2981) at --rows — part bitwise and µs a call")
 a = ap.parse_args()
 a.rows = a.rows or ("4,16,96,8192" if a.ab else "4,16,8192")
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -96,23 +106,157 @@ def rank_slices(r):  # TP2: w1 rows / w2 columns of hidden [2048 r, 2048 r + 204
 
 R = [rank_slices(r) for r in range(2)]
 if a.ab:
+    RW = (W1, S1, W2, S2)  # world 1: the whole hidden (P2728's arms)
     del W1, S1, W2, S2
-    print(f"[moe] defaults: moe_pf {m.patch_on('moe_pf')}, moe_scale4 {m.patch_on('moe_scale4')}", flush=True)
+    if a.w2diag and a.sector:
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        big = torch.randint(0, 255, (1 << 30,), dtype=torch.uint8, device=dev)  # 1 GiB: past L2
+        sink = torch.zeros(1 << 16, dtype=torch.int32, device=dev)
+        ctas, per = (1 << 30) // 32 // 4096, 4096
+
+        def sect(P, Q):
+            ts = []
+            for i in range(7):
+                e0.record()
+                m.sector(big, ctas, per, P, Q, sink)
+                e1.record()
+                torch.cuda.synchronize()
+                if i >= 2:
+                    ts.append(e0.elapsed_time(e1) * 1000)
+            return sorted(ts)[2]
+        g0 = m.fetch_gran(0)
+        for gr in [0, 32, 64, 128]:
+            if gr:
+                m.fetch_gran(gr)
+            base_t = sect(1, 1)
+            line = [f"all {base_t:.0f} µs ({(1 << 30) / base_t / 1e3:.0f} GB/s)"]
+            for P, Q in ((2, 1), (4, 1), (4, 2), (8, 1), (8, 2), (5, 1)):
+                tt = sect(P, Q)
+                line.append(f"{Q}/{P} {tt / base_t:.2f}")
+            print(f"[moe] sector probe, L2 fetch granularity {'default ' + str(g0) if not gr else gr} B: time vs all — "
+                  + " · ".join(line), flush=True)
+        m.fetch_gran(g0)
+        del big
+    if a.w2diag:
+        m.patch_set("moe_scale4", True)
+        HCd, HKd = [], []
+        for dk, L_ in ((False, HCd), (True, HKd)):
+            m.patch_set("moe_w2_skip", dk)
+            h = m.experts_new()
+            for e in range(512):
+                m.expert_put(h, e, *(x[e] for x in R[0]))
+            m.patch_set("moe_w2_skip", False)
+            m.experts_finish(h)
+            L_.append(h)
+        rows = [int(x) for x in a.rows.split(",")]
+        sc = m.scratch_new(max(rows))
+        flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
+        gen = torch.Generator(device=dev).manual_seed(5)
+        from torch.profiler import ProfilerActivity, profile
+        for M in rows:
+            c = (torch.randn(M, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
+            lg = (c.float() @ gate.float().t()).contiguous()
+            z = (c.float() @ down.float().t()).bfloat16().contiguous()
+            ids, w = m.route(lg, bias)
+            m.experts(HCd[0], sc, z, ids, w, False)
+            v = m.view(sc, M)
+            hq, cnt, off, nact = v[2], v[5].cpu(), v[6].cpu(), int(v[7][0])
+            dead = tot = 0
+            for e in range(512):
+                if cnt[e] > 0:
+                    live = (hq[int(off[e]):int(off[e]) + int(cnt[e])] != 0).any(0)
+                    dead += int((~live).sum())
+                    tot += 2048
+            line = []
+            for name, HH in (("P1200", HCd[0]), ("P2728+P1200", HKd[0])):
+                ks = collections.defaultdict(list)
+                for i in range(12):
+                    flush.zero_()
+                    torch.cuda.synchronize()
+                    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                        m.experts(HH, sc, z, ids, w, False)
+                        torch.cuda.synchronize()
+                    if i < 2:
+                        continue
+                    for ev in prof.key_averages():
+                        t = getattr(ev, "device_time_total", None) or getattr(ev, "cuda_time_total", 0)
+                        if t and "zero_" not in ev.key and "fill" not in ev.key.lower():
+                            k = ev.key.replace("void ", "").split("<")[0].split("(")[0].split("::")[-1][:20]
+                            ks[k].append(t)
+                line.append(name + ": " + " · ".join(f"{k} {sorted(t)[len(t) // 2]:.1f}" for k, t in
+                                                     sorted(ks.items(), key=lambda x: -sorted(x[1])[len(x[1]) // 2])[:5]))
+            print(f"[moe] M {M} ({nact} experts, union-dead w2 neurons {dead / max(1, tot):.3f}) µs by kernel (median of 10, "
+                  f"weights from DRAM): " + " | ".join(line), flush=True)
+        m.scratch_free(sc)
+        for h in HCd + HKd:
+            m.experts_free(h)
+        print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+        sys.exit(1 if bad else 0)
+    if a.w1pf:  # world 1 prefill tiles only
+        def up1(dk):
+            m.patch_set("moe_scale4", True)
+            m.patch_set("moe_w2_skip", dk)
+            h = m.experts_new(4096)
+            for e in range(512):
+                m.expert_put(h, e, *(x[e] for x in RW))
+            m.patch_set("moe_w2_skip", False)
+            m.experts_finish(h)
+            return h
+        HC1, HK1 = up1(False), up1(True)
+        rows = [int(x) for x in a.rows.split(",")]
+        sc1 = m.scratch_new(max(rows), 4096)
+        flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        gen = torch.Generator(device=dev).manual_seed(5)
+        m.patch_set("moe_pf", True)
+        m.patch_set("moe_pf_dn", True)
+        for M in rows:
+            c = (torch.randn(M, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
+            lg = (c.float() @ gate.float().t()).contiguous()
+            z = (c.float() @ down.float().t()).bfloat16().contiguous()
+            ids, w = m.route(lg, bias)
+            d = sum(int((m.experts(HC1, sc1, z, ids, w, f).view(torch.int16) !=
+                         m.experts(HK1, sc1, z, ids, w, f).view(torch.int16)).sum()) for f in (True, False))
+            say(f"M {M} world 1 P2728+P2981+P2980+P1200 = P2981+P2980+P1200", d == 0, f"part fp32 + bf16: {d} halves differ")
+            res = []
+            for name, HH in (("P2981+P2980+P1200", HC1), ("P2728+P2981+P2980+P1200", HK1)):
+                ts = []
+                for i in range((a.reps or 15) + 2):
+                    flush.zero_()
+                    e0.record()
+                    m.experts(HH, sc1, z, ids, w, False)
+                    e1.record()
+                    torch.cuda.synchronize()
+                    if i >= 2:
+                        ts.append(e0.elapsed_time(e1) * 1000)
+                ts.sort()
+                res.append(f"{name} {ts[len(ts) // 2]:.1f} ({ts[0]:.1f}–{ts[-1]:.1f})")
+            print(f"[moe] M {M} µs a call (world 1, bf16 part, median (min–max)): " + " · ".join(res), flush=True)
+        m.scratch_free(sc1)
+        m.experts_free(HC1)
+        m.experts_free(HK1)
+        print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+        sys.exit(1 if bad else 0)
+    print(f"[moe] defaults: moe_pf {m.patch_on('moe_pf')}, moe_scale4 {m.patch_on('moe_scale4')}, moe_w2_skip "
+          f"{m.patch_on('moe_w2_skip')}", flush=True)
     for r in range(2):  # the compact form's condition: a tile row's scales span ≤ 3 (the row's whole K: one tile column)
         sp = [(x.int().amax(-1) - x.int().amin(-1)) for x in (R[r][1], R[r][3])]
         print(f"[moe] rank {r} scale spans: w1 rows max {int(sp[0].max())} (> 3: {int((sp[0] > 3).sum())}), "
               f"w2 rows max {int(sp[1].max())} (> 3: {int((sp[1] > 3).sum())})", flush=True)
 
-    def upload(r, cs, sl=None):
+    def upload(r, cs, sl=None, dk=False, hidden=2048):
         m.patch_set("moe_scale4", cs)
-        h = m.experts_new()
+        m.patch_set("moe_w2_skip", dk)
+        h = m.experts_new(hidden)
         for e in range(512):
             m.expert_put(h, e, *(x[e] for x in (sl or R[r])))
+        m.patch_set("moe_w2_skip", False)
         return h, m.experts_finish(h)
 
-    HB, HC = [], []
+    HB, HC, HK = [], [], []
     for r in range(2):
         HB.append(upload(r, False)[0])
+        HK.append(upload(r, True, dk=True)[0])
         h, kept = upload(r, True)
         HC.append(h)
         print(f"[moe] rank {r} P1200 compact scales kept: w1 {bool(kept & 1)}, w2 {bool(kept & 2)} (a matrix with a row "
@@ -121,18 +265,23 @@ if a.ab:
     s2c = torch.minimum(R[0][3].int(), R[0][3].int().amin(-1, keepdim=True) + 3).to(torch.uint8).contiguous()
     RS = (R[0][0], R[0][1], R[0][2], s2c)
     HSB = upload(0, False, RS)[0]
+    HSK = upload(0, True, RS, dk=True)[0]
     HSC, kept = upload(0, True, RS)
     say("synthetic w2 scales: both matrices compact", kept == 3, f"kept {kept}")
+    HC1 = upload(0, True, RW, hidden=4096)[0]  # world 1
+    HK1 = upload(0, True, RW, dk=True, hidden=4096)[0]
+    del RW
     rows = [int(x) for x in a.rows.split(",")]
     sc = m.scratch_new(max(rows))
+    sc1 = m.scratch_new(max(rows), 4096)
     gen = torch.Generator(device=dev).manual_seed(5)
     flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
     e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
-    def call(h, pf, z, ids, w, f32, dn=False):
+    def call(h, pf, z, ids, w, f32, dn=False, s=None):
         m.patch_set("moe_pf", pf)
         m.patch_set("moe_pf_dn", dn)
-        return m.experts(h, sc, z, ids, w, f32)
+        return m.experts(h, s or sc, z, ids, w, f32)
 
     def timed(fn, n):
         ts = []
@@ -153,9 +302,10 @@ if a.ab:
         lg = (c.float() @ gate.float().t()).contiguous()
         z = (c.float() @ down.float().t()).bfloat16().contiguous()
         ids, w = m.route(lg, bias)
-        arms = [("P1200", False, HC, False)] + ([("P2980", True, HB, False), ("P2980+P1200", True, HC, False),
-                                                 ("P2981+P2980", True, HB, True), ("P2981+P2980+P1200", True, HC, True)]
-                                                if M > 64 else [])
+        arms = [("P1200", False, HC, False), ("P2728+P1200", False, HK, False)] + (
+            [("P2980", True, HB, False), ("P2980+P1200", True, HC, False), ("P2981+P2980", True, HB, True),
+             ("P2981+P2980+P1200", True, HC, True), ("P2728+P2980+P1200", True, HK, False),
+             ("P2728+P2981+P2980+P1200", True, HK, True)] if M > 64 else [])
         for r in range(2):
             b32 = call(HB[r], False, z, ids, w, True)
             vb = m.view(sc, M) if M > 64 else None
@@ -180,15 +330,46 @@ if a.ab:
             # the w2 compact path (synthetic scales), rank 0 (P2981: against the base path's bytes form)
             q32 = call(HSB, False if dn else pf, z, ids, w, True)
             c32 = call(HSC, pf, z, ids, w, True, dn)
+            k32 = call(HSK, pf, z, ids, w, True, dn)
             d32 = int((q32.view(torch.int32) != c32.view(torch.int32)).sum())
+            dk32 = int((q32.view(torch.int32) != k32.view(torch.int32)).sum())
             arm = "P2981+P2980" if dn else "P2980" if pf else "base"
             say(f"{tag} synthetic w2 scales {arm}: compact = bytes", d32 == 0, f"{d32} values differ")
+            say(f"{tag} synthetic w2 scales {arm}: P2728 compact = bytes", dk32 == 0, f"{dk32} values differ")
+        # P2728: each row of this call = the row called alone (batch invariance, decode M 1 tiles), both worlds
+        for nm_, HH, s_ in (("rank 0", HK[0], sc), ("world 1", HK1, sc1)):
+            full = call(HH, M > 64, z, ids, w, True, M > 64, s_)
+            nd = 0
+            for i in sorted({0, M // 2, M - 1}):
+                one = call(HH, False, z[i:i + 1].contiguous(), ids[i:i + 1].contiguous(), w[i:i + 1].contiguous(), True,
+                           s=s_)
+                nd += int((one.view(torch.int32) != full[i:i + 1].view(torch.int32)).sum())
+            say(f"{tag} {nm_} P2728 rows = alone (rows 0, M/2, M-1)", nd == 0, f"{nd} values differ")
+        # world 1 (hidden 4096): P2728 against P1200 (P1200 = the bytes form: its own test above at hidden 2048)
+        arms1 = [("P2728+P1200", False, False)] + ([("P2728+P2980+P1200", True, False),
+                                                   ("P2728+P2981+P2980+P1200", True, True)] if M > 64 else [])
+        for name, pf, dn in arms1:
+            d = 0
+            for f32 in (True, False):
+                bb = call(HC1, pf, z, ids, w, f32, dn, sc1)
+                kk = call(HK1, pf, z, ids, w, f32, dn, sc1)
+                d += int((bb.view(torch.int16) != kk.view(torch.int16)).sum())
+            say(f"{tag} world 1 {name} = P1200" + (" (same tiles)" if pf else ""), d == 0, f"part fp32 + bf16: {d} halves differ")
         n = a.reps or (50 if M <= 64 else 15)
         res = []
         for name, pf, HH, dn in [("base", False, HB, False)] + arms:
             md, lo, hi = timed(lambda: call(HH[0], pf, z, ids, w, False, dn), n)
             res.append(f"{name} {md:.1f} ({lo:.1f}–{hi:.1f})")
-        print(f"[moe] {tag} µs a call (rank 0, bf16 part, median (min–max) of {n}): " + " · ".join(res), flush=True)
+        call(HB[0], False, z, ids, w, False)
+        zf = float((m.view(sc, M)[2] == 0).float().mean())
+        print(f"[moe] {tag} µs a call (rank 0, bf16 part, median (min–max) of {n}; h zero bytes {zf:.3f}): " +
+              " · ".join(res), flush=True)
+        if M <= 64:
+            res1 = []
+            for name, HH in (("P1200", HC1), ("P2728+P1200", HK1)):
+                md, lo, hi = timed(lambda: call(HH, False, z, ids, w, False, s=sc1), n)
+                res1.append(f"{name} {md:.1f} ({lo:.1f}–{hi:.1f})")
+            print(f"[moe] {tag} µs a call (world 1, bf16 part): " + " · ".join(res1), flush=True)
         if M > 64:  # where a call's time goes: one call an arm under the profiler, µs by kernel
             from torch.profiler import ProfilerActivity, profile
             for name, pf, HH, dn in [("base", False, HB, False)] + arms:
@@ -209,7 +390,8 @@ if a.ab:
     m.patch_set("moe_pf_dn", True)
     m.patch_set("moe_scale4", True)
     m.scratch_free(sc)
-    for h in HB + HC + [HSB, HSC]:
+    m.scratch_free(sc1)
+    for h in HB + HC + HK + [HSB, HSC, HSK, HC1, HK1]:
         m.experts_free(h)
     print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
     sys.exit(1 if bad else 0)
