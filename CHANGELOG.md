@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.8 — 2026-12-25
+- common: DSV4.1: prompt-end checkpoints saved inside the prefill step (8K cold first token 2.72 → 2.52 s, SMB C4 37.4 → 34.1 s; same bits)
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.7 — 2026-12-25
 - decode, the routed experts' down projection (P2728 `moe_w2_skip`, default on): w2 stored a neuron at a time (64-byte units, the same bytes, one copy) and a neuron whose ReLU² output is 0 for every row the expert takes in the step is not read — 79–87 % of them in real decode; the same bits (prefill reads the new layout with the base's sums, not slower); a verify step at TP2 22.88 → 20.87 ms (one agent) and 36.26 → 30.40 ms (four at once), at TP1 38.45 → 34.78 and 58.70 → 49.03 ms
 - speed (`server/bench_lite.py --std`, one pair and one Spark alone, 2026-12-25): decode code at TP2 93.8 tok/s one agent · 260.3 four at once (1.1.5: 90.0 · 233.6), at TP1 59.5 · 163.0 (50.9 · 140.5); prefill unchanged (TP2 64K 8,007 tok/s, TP1 5,210)
