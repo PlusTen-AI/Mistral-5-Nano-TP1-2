@@ -60,6 +60,9 @@
 // the drafter is in the build (model/mtp.{h,cc}); a plain switch, not __has_include — a build cache would keep objects
 // compiled before the header existed (no dependency on a file that was missing)
 #define M5N_MTP 1
+// the second drafter (model/dflash.{h,cc}, model/dfl_pick.cc; patch 3301 dflash2, off by default)
+#include "model/dfl_len.h"
+#include "model/dflash.h"
 
 namespace PLUS_NS {
 
@@ -81,6 +84,37 @@ struct MtpRowsT {
   std::vector<int> next;
 };
 #endif
+
+// P3341 dfl_pick: per sequence the windows of each drafter's rounds (GLM-5.3-Flash PickN's form, with an evidence rule;
+// model/dfl_pick.cc) — d 0 the MTP, 1 DFlash2
+struct PickN {
+  // start: a reply's first drafter — the MTP (the verified baseline: a switch needs evidence); warm: rounds before the
+  // first probe (8: the MTP's window has evidence first); probe / probe_max: a probe's rounds at least / at most (past `probe` only while the probed drafter looks
+// ahead but not yet clearly);
+  // period … period_max: rounds between probes (a probe not taken doubles it); z: the gap a switch needs in standard
+  // errors of the two drafters' tokens-per-ms estimates (DFlash-2's tokens a round are heavy-tailed: 1 … 16), margin: a
+  // relative gap on top; decay: a window's weight decay a round of its drafter
+  int start = 0, warm = 8, probe = 4, probe_max = 16, period = 32, period_max = 128, up = 2;
+  // z_to[d]: the standard errors a switch onto drafter d needs — onto DFlash-2 1.5, back onto the MTP 0.5 (the verified
+  // baseline is the cheaper error); var0[d] / k0: a drafter's prior variance of tokens a round (12-25 r1 – r7: the MTP's
+  // 1 … 4 tokens ~1.2, DFlash-2's 1 … 16 ~4) weighed as k0 rounds into a window's spread — a short window's spread
+  // (2 rounds of 1 token: 0) says nothing
+  double margin = 0.02, z_to[2] = {0.5, 1.5}, var0[2] = {1.2, 4.0}, k0 = 8.0, decay = 31.0 / 32.0;
+  struct Slot {
+    int cur = 0, probing = -1, left = 0, pr = 0, since = 0, per = 32, full_run = 0, last_early = 0;
+    bool judge = false;  // a probe just ended — its outcome read at this decision
+    bool first = true;   // no probe yet in this reply (the first after `warm` rounds)
+    // decayed sums by drafter: rounds, tokens, tokens², verify rows
+    double wn[2] = {0, 0}, wt[2] = {0, 0}, wq[2] = {0, 0}, wr[2] = {0, 0};
+    long rounds[2] = {0, 0}, probes = 0, takeovers = 0;
+  };
+  std::vector<Slot> s;
+  void init(int slots) { s.assign(size_t(slots), Slot{}); }
+  void reset(int slot);
+  // a round of the slot drafted by d: emitted tokens, verify rows, full = d's whole chain verified and accepted
+  void round(int slot, int d, int emitted, int rows, bool full);
+  void probe_start(Slot& q, int d);  // (the probed drafter's old window halved: kept, but the probe weighs)
+};
 
 struct EngineCfg {
   std::string model_dir, table;
@@ -173,6 +207,22 @@ class Engine {
 #if M5N_MTP
   Mtp* mtp() { return mtp_; }
 #endif
+  // ---- the second drafter (patch 3301 dflash2; model/dfl_pick.cc) — nothing below acts while it is not loaded -----
+  // both(): DFlash2 loaded beside the MTP. max_drafts(): the drafts a round at most (Spec's ndraft: the q rows' stride)
+  bool both() const { return dfl_ != nullptr; }
+  Dflash2* dflash() { return dfl_.get(); }
+  int max_drafts() const { return dfl_ ? kDflDrafts : c_.ndraft; }
+  // draft_init's DFlash2 tables (model/dfl_len.h): dfl — a DFlash2 round's ms (verify + the block) by B and R, and its
+  // rates r_1 … r_15; mtp — an MTP round's ms on the same verify points (the chooser's: the MTP's own lengths keep
+  // Mtp::set_cost's table)
+  // all: (tests — the rates' measurement) every DFlash-2 draft verified (the table and the rule not used)
+  void set_dfl_cost(const DflCost& dfl, const DflCost& mtp, bool all = false) { dcost_ = dfl, mcost_ = mtp, dall_ = all; }
+  // tests (conc_prof dfl=): −1 the chooser (P3341; off: DFlash2), 0 every round on the MTP, 1 every round on DFlash2
+  void dfl_force(int f);
+  std::map<std::string, double> pick_stats(bool reset);  // the [pick] counters (binding spec_stats)
+  void pick_begin(int slot);  // a new reply in the slot: its chooser windows start over
+  void copy_round(int slot);  // a copy round's drafts are no drafter's (not counted)
+  const bf16* dfl_taps() const;  // tests: the last step's tap rows [rows][5 · 3072] (null without the drafter)
   Spec* spec = nullptr;  // the round loop the drafter writes q rows into (the binding's)
   std::function<void(const std::vector<SpecSeq*>&)> draft;  // SpecTarget::draft without the drafter (tests)
   bool has_drafter() const;
@@ -296,6 +346,30 @@ class Engine {
 #if M5N_MTP
   Mtp* mtp_ = nullptr;  // (owned)
 #endif
+  // the second drafter (model/dfl_pick.cc)
+  std::unique_ptr<Dflash2> dfl_;
+  int k_dfl_ = -1;
+  DflCost dcost_, mcost_;
+  bool dall_ = false;
+  PickN pickn_;
+  std::vector<int> dby_;     // per slot: the drafter of its drafts in hand (−1 none / not a drafter's: copy, forced)
+  std::vector<char> dforced_;  // per slot: those drafts were forced (dfl_force), not the chooser's
+  int dforce_ = -1;
+  double dcnt_[6] = {0, 0, 0, 0, 0, 0};  // sequence-rounds, rows, tokens by drafter (MTP, DFlash2)
+  StepInputs mi_;            // the step's context rows' metadata: [kDecMaxRows] then [max_rows] (made with dfl_)
+  dsk::CtxRow* d_meta_ = nullptr;
+  std::vector<dsk::CtxRow> meta_;
+  struct Seg {  // the ctx op's pieces: taps rows [row, row + n) with meta rows [meta, meta + n)
+    int row, meta, n;
+  };
+  std::vector<Seg> segs_;
+  void dfl_load();
+  dsk::Switches dsw() const;
+  int pick_round(const std::vector<SpecSeq*>& q);  // the round's drafter (0 MTP, 1 DFlash2)
+  int pick_first() const;                           // a reply's first drafts' drafter
+  std::vector<int> dfl_len(const std::vector<SpecSeq*>& q) const;
+  void dfl_commit(const std::vector<SpecSeq*>& q, const std::vector<int>& n, const std::vector<int>& keep);
+  void dfl_segs(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& ss, bool prefill);
   std::vector<MtpRowsT> mrows_;  // the last commit's kept rows (the next draft())
   bool mrows_open_ = false;
   bf16* hold_ = nullptr;         // per slot the held last row's hidden [slots][3072]

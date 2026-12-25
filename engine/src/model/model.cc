@@ -82,6 +82,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
+  // P3301: the second drafter beside the MTP (model/dfl_pick.cc; off by default: nothing made) — its verify rounds take
+  // up to 16 rows a sequence (the GDP records), within a decode-kind step's rows
+  if (c_.mtp && patch::on(patch::dflash2)) dfl_load();
+  if (dfl_) c_.logit_rows = std::max(c_.logit_rows, std::min(c_.slots * kMaxSeqRows, kDecMaxRows));
 
   // ---- workspaces (load time, whatever the patch state)
   const int MR = c_.max_rows;
@@ -103,6 +107,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     idx_ws_bytes_ = std::max(one, std::min(idx_ws_bytes(MR, int(c_.ctx + kSlack), W, true), c_.idx_ws_mib << 20));
     k_idxws_ = cache_->workspace("idx_select", idx_ws_bytes_, 1, 1);
   }
+  if (dfl_) k_dfl_ = cache_->ring_kind("dfl.ring", dfl_->d.row_bytes(), kDflLayers, dfl_->d.ring_rows());
 #if M5N_MTP
   if (c_.mtp) {  // the drafter: its caches with the target's (model/mtp.h, the mtp stream; GLM-5.3-Flash's frame)
     MtpCfg mc;
@@ -126,6 +131,16 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   cache_->ready(s_);
   idx_ws_ = cache_->ws(k_idxws_, 0);
+  if (dfl_) {
+    dsk::Cache v[kDflLayers];
+    for (int l = 0; l < kDflLayers; l++) {
+      const RingView r = cache_->ring(k_dfl_, l);
+      v[l] = dsk::Cache{r.base, r.stride, int(r.rows)};
+    }
+    dfl_->d.caches(v);
+    dby_.assign(c_.slots, -1), dforced_.assign(c_.slots, 0);
+    pickn_.init(c_.slots);
+  }
 #if M5N_MTP
   if (mtp_) mtp_->bind(*cache_);
 #endif
@@ -202,9 +217,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   hist_.assign(c_.slots, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   qlog::ok("model", "rank %d ready · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit rows · "
-           "KV pool %zu chunks · vision %s · MTP %s · MemAvailable %.2f → %.2f GiB", c_.rank, W_.bytes / double(1 << 30),
-           c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(), vis_ ? "here" : "rank 0",
-           has_drafter() ? "on" : "off", mem0, mem_available_gib(false));
+           "KV pool %zu chunks · vision %s · MTP %s%s · MemAvailable %.2f → %.2f GiB", c_.rank,
+           W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(),
+           vis_ ? "here" : "rank 0", has_drafter() ? "on" : "off", dfl_ ? " + DFlash-2 (P3301)" : "", mem0,
+           mem_available_gib(false));
 }
 
 Engine::~Engine() {
@@ -215,6 +231,8 @@ Engine::~Engine() {
   delete mtp_;
   mtp_ = nullptr;
 #endif
+  dfl_.reset();
+  mi_.destroy();
   vis_.reset();
   lp_.reset();
   cache_.reset();
@@ -234,7 +252,8 @@ Engine::~Engine() {
                     (void*)b.KW, (void*)b.Q8, (void*)b.WQ, (void*)b.CAND, (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT,
                     (void*)b.PART, (void*)b.LSE, (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F,
                     (void*)b.SF, (void*)b.RL, (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP,
-                    (void*)b.RN, (void*)b.RT, (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.FY, (void*)b.GO})
+                    (void*)b.RN, (void*)b.RT, (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.FY, (void*)b.GO,
+                    (void*)b.TAP})
       if (p) cudaFree(p);
   }
   for (auto& [n, t] : taps_) cudaFree(t.d);
@@ -268,6 +287,10 @@ void Engine::alloc_buffers() {
   if (c_.world == 2) mk(b.LOGH, LR * kVocabHalf);  // (world 1: the head writes LOG itself)
   mk(b.LOG, LR * kVocab);
   HN_ = b.HN, LOG_ = b.LOG;
+  if (dfl_) {  // P3301: the drafter's taps [rows][5][3072] and its context rows' metadata (decode size, prompt size)
+    mk(b.TAP, MR * kDflTapsW);
+    mi_.init({size_t(kDecMaxRows) * sizeof(dsk::CtxRow), MR * sizeof(dsk::CtxRow)});
+  }
   // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
   const size_t S = c_.slots, D = kDecMaxRows;
   si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, S * sizeof(DsaSeq), S * 4, LR * 4, kGdpLayers * S * sizeof(void*),
@@ -358,6 +381,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   if (int(lr_.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr_.size(), c_.logit_rows);
   R_ = int(lr_.size());
+  if (dfl_) dfl_segs(pos, slot, ss, prefill);  // (P3301: the step's context rows for the drafter — layer.cc draft.ctx)
   run_step();
   ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
   const bool img = nv_ > 0;
@@ -465,6 +489,13 @@ void Engine::run_step() {
   if (ecount_) esteps_++;
   if (graph) si_.send_pinned(up.data(), int(up.size()), size_t(si_.at(11) - si_.base()), s_);
   else si_.send(up.data(), int(up.size()), s_);
+  if (dfl_ && !meta_.empty()) {  // P3301: the context rows' metadata (≤ kDecMaxRows rows: the decode-size block)
+    const bool sm = meta_.size() <= size_t(kDecMaxRows);
+    d_meta_ = reinterpret_cast<dsk::CtxRow*>(mi_.at(sm ? 0 : 1));
+    const StepInputs::Up mu{d_meta_, meta_.data(), meta_.size() * sizeof(dsk::CtxRow)};
+    if (graph && sm) mi_.send_pinned(&mu, 1, size_t(kDecMaxRows) * sizeof(dsk::CtxRow), s_);
+    else mi_.send(&mu, 1, s_);
+  }
   for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
   chk_begin(s_);
   // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial)
@@ -527,6 +558,7 @@ void Engine::reset(int slot) {
 #if M5N_MTP
   if (mtp_) mtp_->reset(slot);
 #endif
+  if (dfl_) dby_[size_t(slot)] = -1, dforced_[size_t(slot)] = 0;
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }
 
@@ -626,7 +658,7 @@ SpecTarget Engine::target() {
                     const std::vector<int>& ss, bool) { return step(ids, pos, sl, ss, true, {}, false, true); };
   t.commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>& p0, const std::vector<int>& n,
                     const std::vector<int>& keep) {
-    (void)n;
+    if (dfl_) dfl_commit(q, n, keep);  // (P3301: the chooser's rounds, the counters)
     std::vector<int> sl(q.size());
     mrows_.assign(q.size(), MtpRowsT{});
     for (size_t b = 0; b < q.size(); b++) {
@@ -639,10 +671,29 @@ SpecTarget Engine::target() {
     commit(sl, keep);
   };
 #if M5N_MTP
-  if (mtp_)  // the round's verify lengths: the drafter's rule (model/mtp_len.h)
-    t.lengths = [this](const std::vector<SpecSeq*>& q) { return mtp_->lengths(q); };
+  if (mtp_)  // the round's verify lengths: the drafter's rule (model/mtp_len.h; P3301: a DFlash2 round's, dfl_len)
+    t.lengths = [this](const std::vector<SpecSeq*>& q) {
+      if (!dfl_) return mtp_->lengths(q);
+      std::vector<SpecSeq*> qm, qd;  // (one drafter a round — a reply's first drafts may have come from the other)
+      for (SpecSeq* x : q) (dby_[size_t(x->slot)] == 1 ? qd : qm).push_back(x);
+      if (qd.empty()) return mtp_->lengths(q);
+      if (qm.empty()) return dfl_len(q);
+      const std::vector<int> lm = mtp_->lengths(qm), ld = dfl_len(qd);
+      std::vector<int> out(q.size());
+      size_t im = 0, id = 0;
+      for (size_t b = 0; b < q.size(); b++) out[b] = dby_[size_t(q[b]->slot)] == 1 ? ld[id++] : lm[im++];
+      return out;
+    };
 #endif
   t.draft = [this](const std::vector<SpecSeq*>& q) {
+    if (dfl_ && spec) {  // P3301: one drafter for the whole round (P3341's choice, or dfl_force's)
+      const int d = pick_round(q);
+      for (SpecSeq* x : q) dby_[size_t(x->slot)] = d, dforced_[size_t(x->slot)] = dforce_ >= 0;
+      if (d == 1) {  // the MTP's caches take this round's kept rows at the next step (mrows_ stays open)
+        dfl_->d.draft(q, spec, c_.ctx, s_, dsw());
+        return;
+      }
+    }
 #if M5N_MTP
     if (mtp_ && spec) {
       for (const MtpRowsT& m : mrows_)
@@ -662,6 +713,16 @@ void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   mrows_.assign(q.size(), MtpRowsT{});
   mrows_open_ = false;
   for (size_t b = 0; b < q.size(); b++) mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
+  // P3301: a reply's first drafts — the chooser's start drafter (PickN::start: the MTP), the forced one, or DFlash-2
+  // with P3341 off; on DFlash-2 the MTP's held row stays held: the next step feeds it (mtp_before_step)
+  if (dfl_ && spec) {
+    const bool d1 = pick_first() == 1;
+    for (SpecSeq* x : q) dby_[size_t(x->slot)] = d1 ? 1 : 0, dforced_[size_t(x->slot)] = dforce_ >= 0;
+    if (d1) {
+      dfl_->d.draft(q, spec, c_.ctx, s_, dsw());
+      return;
+    }
+  }
   for (size_t b = 0; b < q.size(); b++) hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
 #if M5N_MTP
   if (mtp_ && spec) {
@@ -758,6 +819,7 @@ double Engine::mem_reclaim(const std::function<void()>& also) {
 #if M5N_MTP
     if (mtp_) mtp_->drop_graphs(warm_pinned_);
 #endif
+    if (dfl_) dfl_->d.drop_graphs();  // (P3301: the DFlash-2 draft graphs, captured again at their next use)
   }, [&] {
     if (also) also();
     malloc_trim(0);
@@ -819,11 +881,15 @@ void Engine::warm_end(double rounds_gib, long draft_made) {
 }
 
 double Engine::draft_budget_gib() const {  // the draft graphs up to their cap at the serving rounds' size bound
+  double g = 0.0;
 #if M5N_MTP
   if (mtp_ && patch::on(patch::step_graph))
-    return double(std::max<long>(0, long(mtp_->graph_cap()) - long(warm_draft_graphs_))) * draft_graph_gib_;
+    g = double(std::max<long>(0, long(mtp_->graph_cap()) - long(warm_draft_graphs_))) * draft_graph_gib_;
 #endif
-  return 0.0;
+  // P3301: DFlash-2's draft graphs (core/drafter.cc keeps ≤ 32, LRU) at the MTP's per-graph bound [estimate: a block
+  // forward's graph about an MTP chain's]
+  if (dfl_ && patch::on(patch::draft_graph)) g += 32.0 * draft_graph_gib_;
+  return g;
 }
 
 double Engine::graph_budget_gib() const {  // (core/post_load.h; no graphs or no warm-up: 0)

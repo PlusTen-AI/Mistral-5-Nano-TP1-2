@@ -170,6 +170,8 @@ class Mtp {
   void drop_graphs(bool keep_pinned = false);
   void pin_graphs();            // the draft graphs held now: the warm-up set drop_graphs(true) keeps
   size_t graphs_held() const;   // draft graphs held
+  // the draft-only NVFP4 copy of this rank's lm_head half (null: not made) — the second drafter's head hook (P3301)
+  const Lin* head_nvfp4() const;
   size_t graph_cap() const;     // … at most (MtpCfg::graph_cap)
 
   // ---- tests -----------------------------------------------------------------------------------------------------

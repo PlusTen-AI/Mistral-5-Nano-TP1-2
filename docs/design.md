@@ -21,6 +21,7 @@ the engine computes every tensor as that code does, and nothing below it. There 
 | DSA KV, index keys | — | FP8, the model's own cache formats: a 528-byte [K \| V] row and a 132-byte key a token and layer |
 | vision tower (Pixtral-style, 30 layers × 2048) | BF16 | `kernels/vision` with the common vit attention at head dim 128, bf16 linears |
 | MTP drafter | as above | its decode linears at 4 bits (P3320, NVFP4 W4A16 through `kernels/linear`); drafts only, the target checks every token |
+| DFlash-2 drafter (`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`, not part of the official serving) | BF16 | its linears at 4 bits (NVFP4 W4A16, made at load by `kernels/linear`'s rule; the convs, selector and norms BF16 as stored), its ring K / V BF16; drafts only, the target checks every token |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step. Decode, verify rows, copy rounds and cache reuse therefore give the same bits for the
@@ -59,9 +60,9 @@ transport. Prefill lanes (P260) still split a step; the sequence-parallel projec
 off. The sums a TP2 rank splits in two partials run whole here, so TP1 is its own engine to the last bits —
 deterministic and batch-invariant like TP2, held to the same reference gate (the reference's greedy tokens on both
 prompts, greedy draft rounds equal to plain greedy decoding) and to its own stage hashes (`golden/golden-tp1.json`).
-The engine takes about 62 GiB of the node (weights 54.5 GiB on the GPU and its buffers); TP1 serves 8 slots and a
-31 GiB pool, ≈ 21 GiB left at ready (`serve.model.toml` `[world.1.server]`). The drafter's verify lengths use a
-round-cost table measured at world 1.
+The engine takes about 66 GiB of the node (weights 54.5 GiB on the GPU and its buffers, DFlash-2 0.8 GiB); TP1 serves
+8 slots and a 31 GiB pool, ≈ 17 GiB left at ready (`serve.model.toml` `[world.1.server]`). The MTP's verify lengths
+use a round-cost table measured at world 1 (DFlash-2's: TP2's table).
 
 ## The wide residual and the MoE shortcut
 
@@ -112,8 +113,10 @@ and rounded once in the write.
   drafts are made. Greedy requests get plain decoding's tokens, sampled ones the same distribution (P016 block
   verification for T > 0).
 - Verify lengths: a sequence's drafts a round from their own confidence (P684; P809 for greedy sequences) and the
-  round's cost from a table measured on this engine at 1, 4 and 16 sequences (P3006; a table for each world) — one
-  rule at every temperature, no fixed count; every rule keeps the output distribution.
+  round's cost from a table measured on this engine at 1, 4 and 16 sequences (P3006 for the MTP, `model/dfl_len.h` for
+  DFlash-2 — each drafter its own table; the MTP's a table for each world, DFlash-2's TP2's, and at TP1 the chooser
+  weighs both on TP2's tables) — one rule at every temperature, no fixed
+  count; every rule keeps the output distribution.
 - Forced tokens: the thinking budget and loop guard (counted inside the reply's `[THINK]` block only) and
   `tool_choice` forcing — a forced call opens right after a closed thinking block, or at the reply's first token when
   the reply does not think.
@@ -129,7 +132,8 @@ and rounded once in the write.
   are counted by P125 `kv_pool` in 2 MiB chunks: ≈ 2,970 B a token on each node, so 56 GiB (`server.kv_pool_gib`) ≈
   20M tokens shared by the 16 slots (uncapped, the room left gives about 23M). A request is placed when the pool holds
   its prompt and its output reservation; a 1M-token request takes ≈ 3 GB a node. At TP1 the one GPU holds every
-  position, ≈ 5,940 B a token: 31 GiB ≈ 5.57M tokens shared by 8 slots.
+  position, ≈ 5,940 B a token: 31 GiB ≈ 5.55M tokens shared by 8 slots. DFlash-2's ring is a fixed 2,176 rows a slot
+  (5 layers' BF16 K / V, its window plus a block: 5.6 MB a slot a node, 11 MB at TP1), outside the pool.
 - What only moves forward is the DeltaProduct state: fixed in size, ≈ 35 MiB a slot a rank (the 32 layers' states and
   convolution rows, and records of 16 rows so a verify can roll back); ≈ 71 MiB a slot at TP1 (all 24 heads).
 - **Prefix checkpoints** (P146): a slot copies its DeltaProduct state at the prompt's end and at points inside it
@@ -147,15 +151,31 @@ and rounded once in the write.
   node has under 3 GiB available and get HTTP 503 under 2 GiB; the start checks each rank after the pool with the
   graphs, the HTTP process and a dip reserved.
 
-## Speculative decoding (`engine/src/model/mtp.cc`, `kernels/mtp`)
+## Speculative decoding (`engine/src/model/mtp.cc`, `kernels/mtp`; `model/dflash.cc`, `model/dfl_pick.cc`)
 
-- **Drafter**: the checkpoint's MTP layer — embedding and hidden normed and joined by `mtp_linear`, a DSA layer with its
-  own indexer, a latent MoE with its shared expert, the target's head — applied up to three times a round (the card's
-  `num_speculative_tokens` 3). Each pass writes its own KV row and index key at its position and picks its own top 2048
-  (no index sharing). Its norms and adds keep the fork's bf16 rounding points.
-- **Draws**: every target draw and every draft use the same noise, a function of seed, position and token; the MTP
-  draws its drafts from its own logits when a sequence samples. A round keeps the drafts the target's own draw equals,
-  so the emitted tokens are plain decoding's at every temperature.
+- **Drafters**: two, one a round for the whole round (P3341).
+  - The checkpoint's MTP layer — embedding and hidden normed and joined by `mtp_linear`, a DSA layer with its own
+    indexer, a latent MoE with its shared expert, the target's head — applied up to three times a round (the card's
+    `num_speculative_tokens` 3). Each pass writes its own KV row and index key at its position and picks its own top
+    2048 (no index sharing). Its norms and adds keep the fork's bf16 rounding points.
+  - tlwu's DFlash-2 (P3301; `./start.sh download` fetches it beside the checkpoint, `server/model.py` EXTRA_FILES; a
+    node without it runs the MTP alone): 5 Qwen3-style layers with grouped dynamic convs over a block of 16 rows (the
+    last token and 15 mask rows, causal inside the block, every layer a 2,048-position window), a low-rank selector
+    walking the target head's top 32 a row — up to 15 drafts in one forward. Its context is the target's own
+    normalized mixer inputs of sublayers 5, 21, 39 and 57 and the final readout (5 row copies a step, its K / V rows
+    written in every step: a decode step's rows, a prompt chunk's last 2,176 a sequence), on the common drafter
+    library (`core/drafter.h`, `kernels/dsk`) at SpecForge's rounding points; the target's embedding and the MTP's
+    4-bit head copy.
+- **The round's drafter** (P3341, `model/dfl_pick.cc`): per sequence, decayed windows of each drafter's rounds (tokens,
+  their spread, verify rows); a reply starts on the MTP, DFlash-2 is probed for a few rounds after 8 and then every
+  32 … 128, and the round moves to the other drafter only right after its probe and when its expected tokens per ms of
+  the whole round (the verify by rows from the round-cost tables, plus that drafter's forward) lead by 2 % plus 1.5
+  standard errors (back to the MTP: 0.5). Both drafters stay current whichever drafts: the MTP takes a DFlash-2 round's
+  kept rows at the next step.
+- **Draws**: a sampling sequence's drafts are drawn from their drafter's own distribution (the MTP's logits; DFlash-2's
+  walk over its 32 candidates), seeded by the sequence's seed and position; a round accepts them by standard
+  speculative sampling with those q rows (P016 block verification) — the target's distribution at every temperature,
+  plain decoding's tokens when greedy (checked: the same greedy tokens with the MTP, DFlash-2 and the chooser).
 - **Copy drafts** (P168, `server/copy_draft.py`): a request decoding alone whose reply repeats text of its history, or
   of the request's `prediction`, verifies the up to 15 tokens that followed it there in place of the drafter's; a wrong
   copy only costs rows.
@@ -201,7 +221,8 @@ its base kernel bit for bit in its unit test, and the whole default set against 
 ([patch_check.py](../engine/tests/patch_check.py), `golden/`). Patches that change only the drafts or how many are
 verified keep the output distribution. Patch numbers are one list across the plus engines (common 1–999, formats
 1000s, blocks 2000s, drafters 3000s, model-only 4000s); this engine's own are its blocks' (P2960, P2966, P2970–P2973, P2975, P2980, P2981, P2992),
-the drafter's P3006 and P3320, and the model-only P4670, P4671 and P4680.
+the drafters' P3006, P3320, P3301, P3341 and P3342, and the model-only P4670, P4671 and P4680 (P751, P3108–P3110 and
+P3340: the common drafter library's switches, with Muse Glimmer's numbers).
 
 ## Communication
 

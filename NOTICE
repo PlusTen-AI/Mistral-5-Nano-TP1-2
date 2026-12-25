@@ -41,9 +41,16 @@ This product includes code ported from or written after:
 The image installs xgrammar 0.2.9 (https://github.com/mlc-ai/xgrammar, Apache-2.0) for the tool-call grammar (P808,
 server/grammar.py); it is not part of this repository.
 
+The second drafter's forward (engine/src/model/dflash.{h,cc} on the common drafter library; the reference
+tools/ref/dfl2_ref.py) is written from SpecForge (github.com/sgl-project/SpecForge @ 0829fb73, MIT License, Copyright
+(c) 2025 sgl-project): specforge/modeling/draft/dflash2.py (DFlashGroupedConv, the decoder layer, CandidateSelector) and
+dflash_mask.py (the causal block mask with its window) — written anew, no code copied.
+
 The model's math (docs/model.md) and the reference forward (tools/ref/m5n_ref.py) are written from Mistral's vLLM fork @
 16916ca8 (vllm/models/mistral/mistral_large5/nvidia/, Apache-2.0), cross-checked with upstream vLLM @ 9c57e68c97
 (vllm/models/nemotron_shortcut, Apache-2.0).
 
 Not part of this repository (fetched by ./start.sh download, each under its own license):
-  the model weights — mistralai/NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Ecosystem Open-Weight License).
+  the model weights — mistralai/NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Ecosystem Open-Weight License);
+  the DFlash-2 drafter — tlwu/NemoChonk-Nano-95B-A7B-DFlash2 @ 9ab9d4aa, trained by tlwu for this model (Mistral 5
+    Ecosystem Open-Weight License, the model's).

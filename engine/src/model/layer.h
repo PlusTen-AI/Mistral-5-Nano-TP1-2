@@ -54,12 +54,15 @@ struct Engine::Bufs {
   bf16* HN;              // final hidden 6 KiB (readout read + final norm)
   bf16* HR;              // the logit rows' hidden [logit_rows][3072]
   float *LOGH, *LOG;     // [logit_rows][131072] · [logit_rows][262144]
+  // the second drafter's taps (P3301; null without it): [5][3072] 30 KiB a row — the attention-norm reads of DSA blocks
+  // 3, 12, 22, 32 (the mixer inputs of sublayers 5, 21, 39, 57) and the final readout HN (model/dflash.h)
+  bf16* TAP = nullptr;
   // taps only (made at the first set_taps)
   bf16* FY = nullptr;    // the FFN read's normed rows (the fork's `f`; the step needs only its MXFP8 bytes)
   bf16* GO = nullptr;    // GDP: the delta rule's output before the gated norm [768]
   // program buffer ids
   int bS, bE, bA, bAQ, bAQS, bC, bFQ, bFQS, bU, bY, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO,
-      bH1, bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP;
+      bH1, bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bTAP = -1;
 };
 
 }  // namespace PLUS_NS

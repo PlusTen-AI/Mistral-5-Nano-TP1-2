@@ -20,6 +20,29 @@ WORLDS = (1, 2)
 # the count is a setting (serve.model.toml [decode] drafts, default DRAFTS; draft_args(S) reads it from S) within it.
 DRAFTS = 3   # the MTP layer applied three times (the card's num_speculative_tokens 3; engine model.h kMtpDrafts)
 
+
+def _dflash2_on():
+    """patch 3301 dflash2 (ON by default, 12-25) in this process's XX_PATCHES — the second drafter (engine model/dflash.h:
+    tlwu's DFlash-2, a 16-row block = 15 drafts a round) beside the MTP; the launcher sets XX_PATCHES from [patches] and
+    adds -dflash2 when the drafter's files are missing on a node (EXTRA_FILES below)"""
+    import os
+    try:
+        import names  # (server/names.py, stdlib only)
+        key = names.env("PATCHES")
+    except Exception:  # noqa: BLE001 (a test that imports this file alone)
+        key = "M5N_PATCHES"
+    on = True
+    for x in os.environ.get(key, "").replace(" ", "").split(","):
+        if x in ("+dflash2", "dflash2"):
+            on = True
+        elif x == "-dflash2":
+            on = False
+    return on
+
+
+if _dflash2_on():
+    DRAFTS = 15  # (P3301: the DFlash-2 block's 15 drafts a round — the most any drafter here makes; the MTP keeps 3)
+
 # MODEL: which drafter (e.g. the checkpoint's MTP layer or a separate block drafter): init's cfg.draft.kind and
 # draft_init's kind (server/main.py). "" = the binding's one.
 DRAFTER = "mtp"
@@ -84,20 +107,59 @@ PATCH_FIXED = {
 # MXFP8 drafter): r_j = a_j / a_{j−1} from the emitted-length histogram of whole chains at B 4 (f3, prose + code:
 # 243/210/146/169); th_j = θ / r_j, θ = λ · ΔT = 0.0713 tok/ms (c 1 at the built thresholds) × (1.54 ms a verify row +
 # ~1.4 ms a chain step) = 0.21 (core/spec.h).
-ROUND_VERIFY_MS = {1: ((1, 18.48), (2, 20.10), (3, 21.22), (4, 22.75)),
-                   4: ((4, 23.95), (8, 28.74), (12, 31.58), (16, 34.60)),
+# 12-25 (m5n-df2): B 1 / B 4 refreshed to the verify step after P2728 moe_w2_skip (1.1.7: the step 2 … 6 ms faster) —
+# results/runs/2026-12-25-m5n-w2skip/ms-r1.log, its P2728 arm (A–B, the defaults, step_prof --seqs 1,4 --ctx 8192,
+# prose); B 16 still fin-r1's (no measurement after P2728: the table's B 4 … 16 rows interpolate towards it). Before:
+# B 1 18.48 / 20.10 / 21.22 / 22.75, B 4 23.95 / 28.74 / 31.58 / 34.60 (fin-r1)
+ROUND_VERIFY_MS = {1: ((1, 17.84), (2, 18.83), (3, 20.00), (4, 20.87)),
+                   4: ((4, 21.54), (8, 25.09), (12, 27.54), (16, 30.40)),
                    16: ((16, 40.73), (32, 51.56), (48, 60.08), (64, 68.77))}
 ROUND_REST_MS = ((1, 3.13), (4, 5.54), (16, 10.18))
 # A world's own round-cost table, the same form ({world: …}; a world without one takes TP2's above and the start line
 # says so — verify_note). World 1 (one GB10): measured 12-19 on B (tp1 node stage, step_prof --seqs 1,4,16 --ctx 8192
 # --reps 96 --turns 8, prose + code at the serving sampling, the defaults; results/runs/2026-12-19-engine19/tp1-node/
 # eng.log): the verify walls ([width], prose) and the rest of a round (draft + accept + commit, the mean of prose and code)
-ROUND_VERIFY_MS_W = {1: {1: ((1, 30.82), (2, 32.97), (3, 35.79), (4, 38.21)),
-                         4: ((4, 41.52), (8, 49.52), (12, 56.40), (16, 62.21)),
+# (12-25: B 1 / B 4 after P2728 — ms-r1.log's tp1 P2728 arm, B alone; before 30.82 / 32.97 / 35.79 / 38.21 and 41.52 /
+# 49.52 / 56.40 / 62.21; B 16 as before)
+ROUND_VERIFY_MS_W = {1: {1: ((1, 29.83), (2, 31.35), (3, 32.85), (4, 34.78)),
+                         4: ((4, 35.81), (8, 40.77), (12, 45.04), (16, 49.03)),
                          16: ((16, 69.00), (32, 87.98), (48, 101.57), (64, 113.18))}}
 ROUND_REST_MS_W = {1: ((1, 5.10), (4, 8.48), (16, 14.26))}
 DRAFT_RATES = (0.684, 0.600, 0.537)   # r_1 … r_3
 DRAFT_TH = (0.35, 0.39)               # P684 / P809 th[2], th[3]
+
+# P3301 (the second drafter, off by default): DFlash-2's round-cost table and rates (engine model/dfl_len.h) and the
+# chooser's MTP table on the same verify points (P3341, model/dfl_pick.cc). The verify step's wall by rows a sequence
+# ([width], prose at 8K, 1 … 16 rows) at B 1 and B 4 — measured r1 12-25 (C–D TP2, the defaults + dflash2; conc_prof
+# --seqs 1,4 --ctx 8192: results/runs/2026-12-25-m5n-df2/r1.log); B 16: fin-r1's MTP widths (12-18, before P2728 —
+# [estimate] for the rows past them: the table's last segment). The rest of a DFlash-2 round (the block forward + accept
+# + commit; the mean of prose / code / Korean prose) at B 1 / B 4 (r1.log: 2.93 / 4.84 ms; past B 4 along that segment
+# [estimate]). The rates r_j = a_j / a_{j−1} of the block with all 15 drafts verified (prose + code + Korean prose pooled,
+# B 1 + B 4, the serving sampling: r1b.log). The chooser's MTP rounds: these verify points + ROUND_REST_MS (fin-r1).
+DFL_VERIFY_MS = {1: ((1, 17.93), (2, 19.26), (3, 20.33), (4, 21.46), (5, 22.60), (6, 23.55), (7, 24.58), (8, 25.47),
+                     (9, 26.47), (10, 27.27), (11, 27.99), (12, 28.66), (13, 29.39), (14, 30.13), (15, 30.80), (16, 31.48)),
+                 4: ((4, 21.62), (8, 25.23), (12, 28.39), (16, 30.75), (20, 33.46), (24, 35.55), (28, 37.20), (32, 38.77),
+                     (36, 42.16), (40, 43.44), (44, 44.80), (48, 46.44), (52, 48.80), (56, 50.08), (60, 51.23), (64, 52.40)),
+                 16: ((16, 40.73), (32, 51.56), (48, 60.08), (64, 68.77))}
+DFL_VERIFY_MS_W = {}  # (world 1: TP2's table, not measured at TP1 — verify_note says so through ROUND_VERIFY_MS_W)
+DFL_REST_MS = ((1, 2.93), (4, 4.84))
+DFL_REST_MS_W = {}
+# r1b (12-25, 720 sequence-rounds, all 15 verified): a_1 … a_8 .628 .357 .201 .122 .078 .050 .033 .025 (2.52 tokens a
+# round); r_8 … r_15 pooled (the counts there are a few): 0.60
+DFL_RATES = (0.628, 0.569, 0.564, 0.607, 0.636, 0.643, 0.667, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60)
+
+
+def dfl_args(S, slots, w):
+    """draft_init's DFlash-2 args (engine tests/bind/engine.cpp draft_init): dfl_round_cost / dfl_rmax / dfl_rate and the
+    chooser's pick_mtp_cost — the verify of a decode-kind step holds at most min(slots × 16, 128) rows"""
+    import dspark_cost  # (common server/, stdlib only)
+    rmax = min(slots * 16, 128)
+    own = w in DFL_VERIFY_MS_W  # (a world without its own DFlash-2 table: TP2's for both drafters — the same basis)
+    vm = DFL_VERIFY_MS_W[w] if own else DFL_VERIFY_MS
+    dr = DFL_REST_MS_W.get(w, DFL_REST_MS) if own else DFL_REST_MS
+    mr = ROUND_REST_MS_W.get(w, ROUND_REST_MS) if own else ROUND_REST_MS
+    return {"dfl_round_cost": dspark_cost.round_cost(slots, rmax, vm, dr), "dfl_rmax": rmax,
+            "dfl_rate": list(DFL_RATES), "pick_mtp_cost": dspark_cost.round_cost(slots, rmax, vm, mr)}
 
 
 def _world(S):
@@ -120,10 +182,13 @@ def draft_args(S):
         import settings  # (server/settings.py, stdlib only)
         S = settings.defaults(world=w)[0]
     slots = int(S["server"]["slots"])
-    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    rmax = dspark_cost.rmax_of(slots, 3)  # (the MTP's own table: its 3 drafts — DRAFTS is 15 with P3301)
     vm, rm = ROUND_VERIFY_MS_W.get(w, ROUND_VERIFY_MS), ROUND_REST_MS_W.get(w, ROUND_REST_MS)
-    return {"round_cost": dspark_cost.round_cost(slots, rmax, vm, rm), "rmax": rmax,
-            "rate": list(DRAFT_RATES), "th": list(DRAFT_TH)}
+    out = {"round_cost": dspark_cost.round_cost(slots, rmax, vm, rm), "rmax": rmax,
+           "rate": list(DRAFT_RATES), "th": list(DRAFT_TH)}
+    if _dflash2_on():
+        out.update(dfl_args(S, slots, w))
+    return out
 
 
 def verify_note(S):
@@ -142,6 +207,27 @@ def init_extra(S):
         S = settings.defaults()[0]
     m = S.get("model", {})
     return {"graph_cap": int(m.get("graph_cap", 128)), "idx_ws_mib": int(m.get("idx_ws_mib", 512))}
+
+
+# The second drafter (P3301): tlwu/NemoChonk-Nano-95B-A7B-DFlash2 @ 9ab9d4aa (BF16, 1.12 GB; the engine makes its 4-bit
+# form at load), beside the checkpoint folder (paths.dflash2 / paths.dflash2_config override the files). server/control.py:
+# fetched with the checkpoint (./start.sh download), sha256-checked, mounted read-only at /dflash2/<file> and named in
+# M5N_DFLASH2 / M5N_DFLASH2_CONFIG (engine model/dfl_pick.cc dfl_load); a node without them starts with patch dflash2 off
+# (the MTP alone).
+DFLASH2 = ("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6",
+           "NemoChonk-Nano-95B-A7B-DFlash2-tlwu")
+EXTRA_FILES = (
+    {"what": "DFlash-2 drafter", "repo": DFLASH2[0], "rev": DFLASH2[1], "file": "model.safetensors",
+     "bytes": 1119685744, "sha256": "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53",
+     "dir": DFLASH2[2], "path_key": "dflash2", "mount": "/dflash2", "env": "DFLASH2", "patch": "dflash2",
+     "off": "the MTP alone", "tag": "draft", "check": "drafter",
+     "note": "tlwu's DFlash-2 drafter weights, BF16 (4-bit at load)"},
+    {"what": "DFlash-2 drafter config", "repo": DFLASH2[0], "rev": DFLASH2[1], "file": "config.json",
+     "bytes": 1234, "sha256": "4503db6fc925dc2df52ffd43067e93304b526c1e0c46a9d72ca1ab7c77bba2d3",
+     "dir": DFLASH2[2], "path_key": "dflash2_config", "mount": "/dflash2", "env": "DFLASH2_CONFIG", "patch": "dflash2",
+     "off": "the MTP alone", "tag": "draft", "check": "drafter",
+     "note": "tlwu's DFlash-2 drafter config.json"},
+)
 
 
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).
@@ -211,11 +297,21 @@ RANK0_GIB = 1.0
 ENGINE_GIB_W1 = 62.5
 
 
+# P3301 (the second drafter, on by default): what DFlash-2 adds to a rank [estimate from its load line, r1 – r10: weights
+# 0.40 GiB a rank at world 2 (0.55 whole), buffers 0.09, the step's tap rows 30 KiB a row (0.12 GiB at 4096 rows), the
+# round loop's q rows for 15 drafts instead of 3 and 128 logit rows: ~0.3] — and to a slot its rings (2176 rows × 512 B ×
+# 5 layers a rank at world 2, × 1024 B at world 1)
+DFL_GIB = {2: 0.9, 1: 1.1}
+DFL_SLOT_BYTES = {2: 5 * 2176 * 512, 1: 5 * 2176 * 1024}
+if _dflash2_on():
+    SLOT_BYTES = {w: SLOT_BYTES[w] + DFL_SLOT_BYTES[w] for w in SLOT_BYTES}
+
+
 def engine_gib(chunk, rank=0, world=2):
     """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2: rank 1 holds no vision tower;
-    world 1: the one rank holds every tensor — ENGINE_GIB_W1)."""
+    world 1: the one rank holds every tensor — ENGINE_GIB_W1) — with P3301 DFlash-2's share (DFL_GIB)."""
     base = ENGINE_GIB_W1 if world == 1 else ENGINE_GIB - (2.9 if rank else 0.0)
-    return base + max(0, chunk - 4096) * CHUNK_GIB / 4096
+    return base + max(0, chunk - 4096) * CHUNK_GIB / 4096 + (DFL_GIB[1 if world == 1 else 2] if _dflash2_on() else 0.0)
 
 
 # MODEL: checks/server_check.py — the media the model reads ("image", "video"; () = text only) and the prompt rows of
