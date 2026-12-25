@@ -104,7 +104,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.2.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -120,7 +120,8 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
   drafts a round in one forward); each round goes to the drafter that gives the request more tokens per
   millisecond, measured as it runs. Against the MTP alone on the same replies (two Sparks, the round profiler; one
   / four agents): code +10 % / −1 % at 8K and +21 % / +48 % at a 128K context, Korean prose +24 % / +16 %, English
-  prose −3 … +10 %. Drafts only propose: the output is unchanged.
+  prose −3 … +10 %; one Spark at 8K: code +9 % / +16 %, Korean prose +6 % / −3 %, English prose −3 % / +2 %. Drafts
+  only propose: the output is unchanged.
 - **Built for GB10.** The fork's expert and attention kernels need datacenter GPUs; here every kernel is written for
   the Spark — MXFP4 experts on MXFP8 activations, MXFP8 linears, the gated DeltaProduct recurrence, the sparse
   attention with its top-2048 indexer.

@@ -141,9 +141,21 @@ DFL_VERIFY_MS = {1: ((1, 17.93), (2, 19.26), (3, 20.33), (4, 21.46), (5, 22.60),
                  4: ((4, 21.62), (8, 25.23), (12, 28.39), (16, 30.75), (20, 33.46), (24, 35.55), (28, 37.20), (32, 38.77),
                      (36, 42.16), (40, 43.44), (44, 44.80), (48, 46.44), (52, 48.80), (56, 50.08), (60, 51.23), (64, 52.40)),
                  16: ((16, 40.73), (32, 51.56), (48, 60.08), (64, 68.77))}
-DFL_VERIFY_MS_W = {}  # (world 1: TP2's table, not measured at TP1 — verify_note says so through ROUND_VERIFY_MS_W)
 DFL_REST_MS = ((1, 2.93), (4, 4.84))
-DFL_REST_MS_W = {}
+# World 1 (one GB10): measured 12-25 on C alone (results/runs/2026-12-25-m5n-tp1/cal.log: r1's form at world 1 — conc_prof
+# --seqs 1,4 --ctx 8192 --reps 48, DFlash-2 every round with all 15 drafts verified, the serving sampling): the verify walls
+# ([width], prose, 1 … 16 rows a sequence) and the rest of a round (the mean of prose / code / Korean prose: B 1 4.30 / 4.38 /
+# 4.29, B 4 7.25 / 7.35 / 7.27); B 16: the MTP's world-1 widths (ROUND_VERIFY_MS_W[1][16], 12-19 — [estimate] past them).
+# The chooser's MTP rounds at world 1: these verify points + ROUND_REST_MS_W[1]. The rates stay DFL_RATES (the same
+# drafter: this run's pooled 720 sequence-rounds 2.54 tokens a round against r1b's 2.52).
+DFL_VERIFY_MS_W = {1: {1: ((1, 29.73), (2, 31.19), (3, 32.40), (4, 34.77), (5, 36.91), (6, 38.25), (7, 39.62), (8, 40.61),
+                           (9, 42.24), (10, 43.20), (11, 44.38), (12, 45.38), (13, 46.44), (14, 47.53), (15, 48.17),
+                           (16, 48.98)),
+                       4: ((4, 36.80), (8, 43.12), (12, 47.55), (16, 51.64), (20, 55.04), (24, 58.03), (28, 60.96),
+                           (32, 63.50), (36, 66.82), (40, 69.02), (44, 71.59), (48, 73.60), (52, 76.72), (56, 78.43),
+                           (60, 79.85), (64, 81.26)),
+                       16: ((16, 69.00), (32, 87.98), (48, 101.57), (64, 113.18))}}
+DFL_REST_MS_W = {1: ((1, 4.32), (4, 7.29))}
 # r1b (12-25, 720 sequence-rounds, all 15 verified): a_1 … a_8 .628 .357 .201 .122 .078 .050 .033 .025 (2.52 tokens a
 # round); r_8 … r_15 pooled (the counts there are a few): 0.60
 DFL_RATES = (0.628, 0.569, 0.564, 0.607, 0.636, 0.643, 0.667, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60)
