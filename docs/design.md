@@ -61,8 +61,8 @@ off. The sums a TP2 rank splits in two partials run whole here, so TP1 is its ow
 deterministic and batch-invariant like TP2, held to the same reference gate (the reference's greedy tokens on both
 prompts, greedy draft rounds equal to plain greedy decoding) and to its own stage hashes (`golden/golden-tp1.json`).
 The engine takes about 66 GiB of the node (weights 54.5 GiB on the GPU and its buffers, DFlash-2 0.8 GiB); TP1 serves
-8 slots and a 31 GiB pool, ≈ 17 GiB left at ready (`serve.model.toml` `[world.1.server]`). The MTP's verify lengths
-use a round-cost table measured at world 1 (DFlash-2's: TP2's table).
+8 slots and a 31 GiB pool, ≈ 17 GiB left at ready (`serve.model.toml` `[world.1.server]`). Both drafters' verify
+lengths, and the round chooser, use round-cost tables measured at world 1.
 
 ## The wide residual and the MoE shortcut
 
@@ -114,9 +114,8 @@ and rounded once in the write.
   verification for T > 0).
 - Verify lengths: a sequence's drafts a round from their own confidence (P684; P809 for greedy sequences) and the
   round's cost from a table measured on this engine at 1, 4 and 16 sequences (P3006 for the MTP, `model/dfl_len.h` for
-  DFlash-2 — each drafter its own table; the MTP's a table for each world, DFlash-2's TP2's, and at TP1 the chooser
-  weighs both on TP2's tables) — one rule at every temperature, no fixed
-  count; every rule keeps the output distribution.
+  DFlash-2 — each drafter its own table, a table for each world) — one rule at every temperature, no fixed count;
+  every rule keeps the output distribution.
 - Forced tokens: the thinking budget and loop guard (counted inside the reply's `[THINK]` block only) and
   `tool_choice` forcing — a forced call opens right after a closed thinking block, or at the reply's first token when
   the reply does not think.
