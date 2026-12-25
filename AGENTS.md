@@ -94,7 +94,11 @@ weights = "/data/models/NemoChonk-Nano-95B-A7B-Preview"   # the checkpoint's fol
 
 Checkpoint missing: look first, then download (`HF_TOKEN` is used if set). It fetches the checkpoint at its pinned
 commit into `paths.weights` (two machines: on both; with `weights_on = "head"`: on the head, and the small files to
-the worker); what is already in place is kept.
+the worker); what is already in place is kept. It also fetches the DFlash-2 drafter (`server/model.py`
+`EXTRA_FILES`: `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` @ `9ab9d4aa`, `model.safetensors` 1,119,685,744 B, sha256
+`928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53`, and its `config.json`, sha256 `4503db6fc925…`)
+into `<paths.weights>/../NemoChonk-Nano-95B-A7B-DFlash2-tlwu/` on every node, checked by sha256 (`paths.dflash2` /
+`paths.dflash2_config` put it elsewhere). Without it the server still starts, with the MTP alone.
 
 ```sh
 ./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
@@ -102,7 +106,8 @@ the worker); what is already in place is kept.
 ```
 
 A rerun resumes. It ends with `[download] checkpoint on both nodes · 4 shards · 59 GiB` (one machine: on this node;
-with `weights_on = "head"`: `checkpoint on <head> · its small files on <worker>`).
+with `weights_on = "head"`: `checkpoint on <head> · its small files on <worker>`) and
+`[download] DFlash-2 drafter on <nodes> · …/model.safetensors · sha256 928390b772c9` (and its config's line).
 
 ## 4. Check
 
@@ -128,10 +133,12 @@ means:
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port` / `weights_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on = "head"`: the weight files on the head, the small files on the worker): `./start.sh download` puts them in place |
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
+| `drafter` | `missing on <node> → the MTP alone`: the DFlash-2 drafter's files are not there (a note, the start goes on without it): `./start.sh download` fetches them |
 
 A good `weights` line: `<paths.weights> · index … · config … · 4 shards · 59 GiB · same on both` (with
 `weights_on = "head"`: `on <head> · <worker> reads its half from it`). `image … built here on the first
-start` and `… copied from the head on the first start` are notes, not errors.
+start` and `… copied from the head on the first start` are notes, not errors. A good `drafter` line:
+`<paths.weights>/../NemoChonk-Nano-95B-A7B-DFlash2-tlwu · present on both nodes` (one machine: on this node).
 
 ## 5. Start
 
@@ -143,10 +150,13 @@ tail -f start.log
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
 machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
-`[kv pool] rank0 · … · 56.0 GiB · ≈ 20.00M tokens …` and `[serve] … · 16 slots · KV pool 56.0 GiB · ≤ 1,048,576 tokens a
-request · chunk 8192 · 3 drafts a round …` (a pool too small for that shows less: report it). One machine:
+`[dflash] rank 0 · DFlash-2 /dflash2 · 15 drafts a round, top 32 · weights 0.40 GiB …`, `[model] rank 0 ready · … · MTP on +
+DFlash-2 (P3301) …`, `[kv pool] rank0 · … · 56.0 GiB · ≈ 19.96M tokens …` and `[serve] … · 16 slots · KV pool 56.0 GiB · ≤
+1,048,576 tokens a request · chunk 8192 · 15 drafts a round …` (a pool too small for that shows less: report it; a node
+without the drafter's files: `[draft] DFlash-2 drafter … not found — patches.dflash2 off (the MTP alone)` and `3 drafts a
+round` — run `./start.sh download`). One machine:
 `[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
-`[kv pool] rank0 · 15872 chunks · 31.0 GiB · ≈ 5.57M tokens · MemAvailable now 20.9 GiB` and `[serve] … · 8 slots · KV
+`[kv pool] rank0 · 15872 chunks · 31.0 GiB · ≈ 5.55M tokens · MemAvailable now 17.2 GiB` and `[serve] … · 8 slots · KV
 pool 31.0 GiB · ≤ 1,048,576 tokens a request …` (a pool too small for that shows less: report it). If a rank stops, the server goes down (two machines:
 both) and the line names the log folder (`.work/results/serve/`, one machine `.work/results/serve-tp1/`); read the
 last lines there and report them.

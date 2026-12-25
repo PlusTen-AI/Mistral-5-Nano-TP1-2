@@ -85,6 +85,7 @@ void Engine::build_program() {
   b.bHEAD = p.buf("HEAD", b.HR, 0);
   b.bKV = p.buf("kv", nullptr, 0, true, true), b.bKEYS = p.buf("keys", nullptr, 0, true, true);
   b.bGDP = p.buf("gdp", nullptr, 0, true, true);
+  if (b.TAP) b.bTAP = p.buf("TAP", b.TAP, long(kDflTapsW) * 2);  // (P3301: the second drafter's taps)
 
   // ---- step-time views
   auto gk = [this] { return prefill_ ? kGemmPrefill : kGemmDec; };
@@ -633,13 +634,38 @@ void Engine::build_program() {
   const int k_g = p.kind("gdp", make(false, 0, false));
   const int k_gm = p.kind("gdp_moe", make(false, 'm', false));
   const int k_dm = p.kind("dsa_moe", make(true, 'm', false));
+  // P3301: the DSA blocks whose mixer read is one of the second drafter's taps (model/dflash.h kDflTapBlock) — their
+  // attention-norm rows (A, written by the boundary before) copied into the tap rows first; a kind of their own, so
+  // the other blocks' plans stay as they were
+  int k_dt = -1;
+  if (b.TAP) {
+    std::vector<POp> v;
+    POp o = op("dfl.tap", {b.bA}, {b.bTAP}, Rows::kRep);
+    o.run = [=](const PCtx& c) {
+      Bufs& b = *b_;
+      const int i = dfl_tap_block(c.layer);
+      if (i < 0) qlog::fail("model", "dfl.tap in block %d (not a tap block)", c.layer);
+      CUDA_CHECK(cudaMemcpy2DAsync(b.TAP + size_t(c.r0) * kDflTapsW + size_t(i) * H, size_t(kDflTapsW) * 2,
+                                   b.A + size_t(c.r0) * H, size_t(H) * 2, size_t(H) * 2, size_t(c.n),
+                                   cudaMemcpyDeviceToDevice, c.s));
+    };
+    v.push_back(o);
+    std::vector<POp> d = make(true, 'm', false);
+    // (after the routing ops, which read C, not A: before the DSA's first op)
+    size_t at = 0;
+    while (at < d.size() && d[at].name.rfind("moe.", 0) == 0) at++;
+    d.insert(d.begin() + long(at), v.begin(), v.end());
+    k_dt = p.kind("dsa_moe_tap", d);
+  }
   std::vector<int> kinds(kBlocks);
   for (int L = 0; L < kBlocks; L++) {
     const BlockW& B = W_.blocks[L];
     const bool last = L == kBlocks - 1;
     if (last && (B.dsa || B.ffn != 'd')) qlog::fail("model", "the last block is not GDP + dense");
     if (B.dsa && B.ffn != 'm') qlog::fail("model", "block %d: DSA without an MoE", L);
-    kinds[L] = last ? k_gl : B.dsa ? k_dm : !B.ffn ? k_g : B.ffn == 'd' ? k_gd : k_gm;
+    kinds[L] = last ? k_gl : B.dsa ? (k_dt >= 0 && dfl_tap_block(L) >= 0 ? k_dt : k_dm) : !B.ffn ? k_g
+               : B.ffn == 'd' ? k_gd : k_gm;
+    if (k_dt >= 0 && dfl_tap_block(L) >= 0 && !B.dsa) qlog::fail("model", "tap block %d is not a DSA block", L);
   }
   p.layers(kinds);
 
@@ -678,6 +704,22 @@ void Engine::build_program() {
   // straight into LOG)
   {
     std::vector<POp> post;
+    if (b.TAP) {  // P3301: the final readout into the taps' last column, then the drafter's context rows — every row of
+                  // a decode-kind step (verify rows too: a rejected one is rewritten before a draft reads it), a prompt
+                  // chunk's last ring_rows() rows a sequence (the only ones a later block reads); segs_ from step()
+      POp dc = op("draft.ctx", {b.bHN, b.bTAP}, {b.bTAP}, Rows::kWhole);
+      dc.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const bool pdl = patch::on(patch::dsp_pdl);
+        for (const Seg& g : segs_) {
+          CUDA_CHECK(cudaMemcpy2DAsync(b.TAP + size_t(g.row) * kDflTapsW + size_t(kDflTaps - 1) * H,
+                                       size_t(kDflTapsW) * 2, b.HN + size_t(g.row) * H, size_t(H) * 2, size_t(H) * 2,
+                                       size_t(g.n), cudaMemcpyDeviceToDevice, c.s));
+          dfl_->d.ctx_dev(b.TAP + size_t(g.row) * kDflTapsW, d_meta_ + g.meta, g.n, c.s, pdl);
+        }
+      };
+      post.push_back(dc);
+    }
     POp o = op("head.lm", {b.bHN}, {b.bHEAD}, Rows::kWhole);
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;

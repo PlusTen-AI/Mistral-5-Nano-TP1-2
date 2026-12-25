@@ -85,7 +85,8 @@ py::dict init(const py::dict& cfg) {
   EngineCfg c;
   c.model_dir = k.model, c.table = k.table, c.world = k.world, c.rank = k.rank, c.head_ip = k.head_ip, c.port = k.port;
   c.slots = k.slots, c.ctx = k.ctx, c.max_rows = k.max_rows, c.logit_rows = std::max(k.logit_rows, k.slots);
-  c.mtp = k.draft, c.ndraft = k.draft ? k.draft_n : kMtpDrafts;
+  // (cfg.draft.n: the most drafts a round of any drafter — 15 with P3301's DFlash-2 block; the MTP's chain ≤ 3)
+  c.mtp = k.draft, c.ndraft = k.draft ? std::min(k.draft_n, kMtpDrafts) : kMtpDrafts;
   c.graph_cap = std::max(32, num<int>(k, "graph_cap", 128, [](const std::string& v) { return std::stoi(v); }));
   c.idx_ws_mib = num<size_t>(k, "idx_ws_mib", size_t(512), [](const std::string& v) { return std::stoul(v); });
   const auto gib = [](const std::string& v) { return std::stod(v); };
@@ -98,7 +99,8 @@ py::dict init(const py::dict& cfg) {
     g_s.init(g_e->cfg().logit_rows);
     g_pen.init(k.slots, kVocab);
   }
-  g_ndraft = g_e->has_drafter() ? c.ndraft : 0;
+  // (P3301, both drafters: the longer one's — the DFlash-2 block's 15)
+  g_ndraft = g_e->has_drafter() ? g_e->max_drafts() : 0;
   return ifb::facts(k.world, kVocab, kMaxSeqRows, g_ndraft);
 }
 void engine_close() {
@@ -205,7 +207,8 @@ void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
 void draft_make() {
   const EngineCfg& c = g_e->cfg();
-  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, c.ndraft), kVocab, g_e->stream(), c.world);
+  // (Spec's ndraft = the q rows' stride a slot: the longer drafter's when both are loaded — P3301)
+  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, g_e->max_drafts()), kVocab, g_e->stream(), c.world);
   g_e->spec = g_spec.get();
   g_tg = g_e->target();
   auto verify = g_tg.verify;
@@ -230,6 +233,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   const int tok = g_spec->first(r, row);
   rmask_drop({slot});
   r.src_ok = true;
+  g_e->pick_begin(slot);  // (P3301: a new reply — the chooser's windows start over; nothing with one drafter)
   if (draft) g_e->draft_held({&r});
   else g_first.insert(slot);
   return tok;
@@ -251,9 +255,13 @@ std::map<std::string, double> spec_stats(bool reset) {
   if (!g_spec) return {};
   const SpecStats s = g_spec->stats;
   if (reset) g_spec->stats = SpecStats{};
-  return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
-          {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
-          {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+  std::map<std::string, double> m = {
+      {"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
+      {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
+      {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+  // P3301: the sequence-rounds, rows and tokens by drafter, the chooser's probes (conc_prof's [pick] line)
+  for (const auto& [k, v] : g_e->pick_stats(reset)) m[k] = v;
+  return m;
 }
 // iface 1 draft_init(kind, args) → facts: kind must be the drafter init made. args (server/model.py draft_args, the
 // same on every rank): round_cost (ms of a round by B sequences and R verify rows, flattened [B][rmax + 1]) + rmax +
@@ -274,10 +282,33 @@ py::dict draft_init(const std::string& kind, const py::dict& args) {
       qlog::fail("draft_init", "round_cost: %zu values, not B rows of rmax %d + 1", c.ms.size(), c.rmax);
   }
   const std::vector<double> th = args.contains("th") ? args["th"].cast<std::vector<double>>() : std::vector<double>{};
+  // P3301 (both drafters): dfl_round_cost (a DFlash-2 round's ms: the verify + the block, flattened [B][dfl_rmax + 1])
+  // + dfl_rmax + dfl_rate (r_1 … r_15) → model/dfl_len.h; pick_mtp_cost (an MTP round's ms on the same verify points,
+  // [B][dfl_rmax + 1]) → the chooser's (P3341). None: DFlash-2 rounds by each sequence's stopping rule, the chooser
+  // keeps the MTP
+  DflCost dc, mc;
+  if (g_e->both() && args.contains("dfl_round_cost")) {
+    dc.ms = args["dfl_round_cost"].cast<std::vector<float>>();
+    dc.rmax = args["dfl_rmax"].cast<int>();
+    const auto r = args["dfl_rate"].cast<std::vector<float>>();
+    if (r.empty() || r.size() > size_t(kDflLenMax)) qlog::fail("draft_init", "dfl_rate: %zu values (1 … %d)", r.size(), kDflLenMax);
+    for (int j = 1; j <= kDflLenMax; j++) dc.rate[j] = r[size_t(std::min<int>(j, int(r.size())) - 1)];
+    if (dc.rmax < 1 || dc.ms.empty() || dc.ms.size() % size_t(dc.rmax + 1))
+      qlog::fail("draft_init", "dfl_round_cost: %zu values, not B rows of dfl_rmax %d + 1", dc.ms.size(), dc.rmax);
+    if (args.contains("pick_mtp_cost")) {
+      mc.ms = args["pick_mtp_cost"].cast<std::vector<float>>(), mc.rmax = dc.rmax;
+      if (mc.ms.size() != dc.ms.size()) qlog::fail("draft_init", "pick_mtp_cost: %zu values (dfl_round_cost's %zu)",
+                                                    mc.ms.size(), dc.ms.size());
+    }
+  }
+  // (tests — the rates' measurement: every DFlash-2 draft verified; args dfl_all or XX_DFL_ALL=1)
+  const char* ea = std::getenv(PLUS_ENV("DFL_ALL"));
+  const bool dall = (args.contains("dfl_all") && args["dfl_all"].cast<int>() != 0) || (ea && *ea && *ea != '0');
   {
     py::gil_scoped_release nogil;
     draft_make();
     g_e->mtp()->set_cost(c);  // (empty: the rule off — every drafted draft verified)
+    if (g_e->both()) g_e->set_dfl_cost(dc, mc, dall);
     SpecRule& r = g_spec->rule;
     const char* e1 = std::getenv(PLUS_ENV("SPEC_TH"));
     const char* e2 = std::getenv(PLUS_ENV("SPEC_THG"));
@@ -289,6 +320,7 @@ py::dict draft_init(const std::string& kind, const py::dict& args) {
   py::dict f;
   f["drafts"] = g_ndraft;
   f["rmax"] = c.rmax;
+  if (g_e->both()) f["dfl_rmax"] = dc.rmax;
   return f;
 }
 // tests (gate.py C): the drafts of a round from the slot's held last prompt row (bonus = its next token, at pos)
@@ -560,9 +592,57 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto v = seqs_of({slot});
     v[0]->cap = cap;
     rmask_drop({slot});
+    g_e->copy_round(slot);  // (P3301: the copy round's tokens are no drafter's)
     return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
   }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
+  // P3301 (tests: conc_prof dfl=, the unit): −1 the chooser, 0 every round on the MTP, 1 every round on DFlash-2;
+  // dfl_both: both drafters are loaded; spec_qp: a slot's drafts' q probabilities (conc_prof [calib])
+  m.def("dfl_force", [](int f) { g_e->dfl_force(f); }, nogil());
+  m.def("dfl_both", []() { return g_e->both(); });
+  m.def("spec_qp", [](int s) { return g_sq.at(s).qp; });
+  // tests (test_dfl2.py): the last step's tap rows 0 … n − 1 [n][15360] bf16, and the last DFlash-2 draft call's
+  // debug rows of B sequences — h [16 B][3072] bf16 (the final norm), ids / x [16 B][32] (the merged candidates and
+  // their unary values), hp [16 B][256] bf16, S [15 B][32][32] fp32 (core/drafter.h dbg_*)
+  m.def("dfl_taps", [](int n) {
+    const bf16* t = g_e->dfl_taps();
+    if (!t) qlog::fail("dfl_taps", "no DFlash-2 drafter (patch dflash2)");
+    auto o = torch::empty({n, kDflTapsW}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+    CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+    CUDA_CHECK(cudaMemcpy(o.data_ptr(), t, size_t(n) * kDflTapsW * 2, cudaMemcpyDeviceToDevice));
+    return o;
+  });
+  // tests: the drafter's 4-bit form of one checkpoint tensor as the load makes it (model/dflash.cc q4_source) → (codes
+  // u8 [n, k/2], scales u8 [n, k/16], global scale); a BF16-kept tensor: (its bf16 bytes as u8, empty, 0)
+  m.def("dfl_q4", [](const std::string& file, const std::string& name) {
+    const dsk::Tensor t = Dflash2::q4_source(file)(name);
+    auto u8 = [](const std::vector<uint8_t>& v, std::vector<int64_t> sh) {
+      auto o = torch::empty(sh, torch::dtype(torch::kUInt8));
+      if (!v.empty()) std::memcpy(o.data_ptr(), v.data(), v.size());
+      return o;
+    };
+    const int64_t n = t.shape.at(0), k = t.shape.size() > 1 ? t.shape[1] : 1;
+    if (t.fmt != dsk::kTNVFP4) return py::make_tuple(u8(t.w, {int64_t(t.w.size())}), u8({}, {0}), 0.0);
+    return py::make_tuple(u8(t.w, {n, k / 2}), u8(t.sc, {n, k / 16}), double(t.g));
+  });
+  m.def("dfl_dbg", [](int B) {
+    if (!g_e->both()) qlog::fail("dfl_dbg", "no DFlash-2 drafter (patch dflash2)");
+    const dsk::Drafter& d = g_e->dflash()->d;
+    CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+    const int M = kDflBlock * B, T = kDflTopK;
+    auto cp = [](const void* src, std::vector<int64_t> shape, torch::Dtype dt, size_t bytes) {
+      auto o = torch::empty(shape, torch::dtype(dt).device(torch::kCUDA));
+      CUDA_CHECK(cudaMemcpy(o.data_ptr(), src, bytes, cudaMemcpyDeviceToDevice));
+      return o;
+    };
+    py::dict r;
+    r["h"] = cp(d.dbg_h(), {M, kDflHidden}, torch::kBFloat16, size_t(M) * kDflHidden * 2);
+    r["ids"] = cp(d.dbg_ids(), {M, T}, torch::kInt32, size_t(M) * T * 4);
+    r["x"] = cp(d.dbg_x(), {M, T}, torch::kFloat32, size_t(M) * T * 4);
+    r["hp"] = cp(d.dbg_hp(), {M, 256}, torch::kBFloat16, size_t(M) * 256 * 2);
+    r["S"] = cp(d.dbg_S(), {kDflDrafts * B, T, T}, torch::kFloat32, size_t(kDflDrafts) * B * T * T * 4);
+    return r;
+  });
   // iface *opt* spec_mask (P808 tool_grammar, the server's call grammar — server/grammar.py)
   m.def("spec_mask", [](int s, const py::bytes& mask) {
     const std::string v = mask;

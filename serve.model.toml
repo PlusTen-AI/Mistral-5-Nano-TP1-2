@@ -16,6 +16,11 @@
 # tekken.json, consolidated-0000N-of-00004.safetensors + index; server/model.py CKPT_MARKER / CKPT_INDEX), 63.28 GB
 weights_repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 weights_revision = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
+# the second drafter's files (server/model.py EXTRA_FILES: tlwu's DFlash-2, fetched by ./start.sh download, mounted at
+# /dflash2): "" = beside the checkpoint folder, ../NemoChonk-Nano-95B-A7B-DFlash2-tlwu/; a missing file starts the server
+# with patch dflash2 off (the MTP alone)
+dflash2 = ""
+dflash2_config = ""
 
 [server]
 # the memory floors (plan.md §7, boss 12-18: admission 3, hard 2 — DeepSeek-V4.1 1.0.2's): below memory_floor_gib new

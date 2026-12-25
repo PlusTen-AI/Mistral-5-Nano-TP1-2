@@ -1,0 +1,7 @@
+{
+ "note": "the prose content at T 0 (drafter rule (5): the measuring form beside the serving sampling)",
+ "request": "Write a thoughtful internal engineering memo of roughly 700 words. A small team must decide whether to buy more local AI hardware or improve utilisation of what it owns. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists.",
+ "sampling": {
+  "temperature": 0
+ }
+}

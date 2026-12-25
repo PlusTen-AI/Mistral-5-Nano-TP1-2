@@ -866,6 +866,8 @@ const bf16* Mtp::t_att(int k) const { return p_->step(p_->ATT, k); }
 const bf16* Mtp::t_r(int k) const { return p_->step(p_->RR, k); }
 const bf16* Mtp::t_g(int k) const { return p_->step(p_->G, k); }
 void Mtp::t_eager(bool on) { p_->eager = on; }
+const Lin* Mtp::head_nvfp4() const { return p_->lmq.w ? &p_->lmq : nullptr; }
+
 void Mtp::t_head(int h) {
   if (h == kMtpHeadNvfp4 && !p_->lmq.w) qlog::fail("mtp", "t_head: no NVFP4 copy (MtpCfg::head / t_all)");
   p_->head = h;
