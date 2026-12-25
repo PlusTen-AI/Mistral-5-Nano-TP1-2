@@ -1,5 +1,5 @@
 {
-  "doc": "gate.py --pf both: the floor of an on arm with a reference-changing prefill-rule patch (pf_rule.REF_CHANGE) = the last verified gate of the engine against its own reference, the other settings the same (boss 12-23). Per prompt, step A over all its dump positions: kl = KL(ref ‖ engine) mean, top1 = top-1 agreement at `positions` rows, nll_engine / nll_ref = the prompt's next-token NLL. A prompt not listed has no record: gate.py judges it against the off arm and says so.",
+  "doc": "gate.py --pf both: the floor of an on arm with a reference-changing prefill-rule patch (pf_rule.REF_CHANGE) = the last verified gate of the engine against its own reference, the other settings the same. Per prompt, step A over all its dump positions: kl = KL(ref ‖ engine) mean, top1 = top-1 agreement at `positions` rows, nll_engine / nll_ref = the prompt's next-token NLL. A prompt not listed has no record: gate.py judges it against the off arm and says so.",
   "floors": [
     {
       "patches": ["gdp_pf_chunk"],

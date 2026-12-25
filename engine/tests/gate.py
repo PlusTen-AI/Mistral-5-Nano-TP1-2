@@ -28,7 +28,7 @@ After the passes (the prefill-rule patches back at their start), with the drafte
      fails), draft acceptance — without a drafter (--no-draft) D alone: rounds of no drafts (the verify / commit path,
      one row a round)
 --pf: the prefill-rule patches (engine/tests/pf_rule.py), switched in this one process (E.patch, both ranks alike):
-  both (default) A and B with them off, then on (judged against a noise floor with ERNIE's thresholds, boss 12-23: the
+  both (default) A and B with them off, then on (judged against a noise floor with ERNIE's thresholds: the
   KL rise bound in proportion to the floor, max(0.02, (KL_X − 1) · floor KL); an NLL up to the reference's not a rise,
   n_on − max(n_floor, n_ref). The floor is the off arm — but when a switched-on patch changes the reference with it
   (pf_rule.REF_CHANGE: the official arithmetic, the dump made in that form) the last verified gate of the engine

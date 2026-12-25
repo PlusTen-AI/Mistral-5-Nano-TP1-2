@@ -246,7 +246,7 @@
     "calls": [],
     "content": "hi{hi"
    },
-   "why": "muse-inference atem.py detect_and_parse (boss 12-23): a call cut by max_tokens gives no calls (the ones before it too), only the text before the calls; finish stays length (the fork returned it with the raw text as arguments)"
+   "why": "muse-inference atem.py detect_and_parse: a call cut by max_tokens gives no calls (the ones before it too), only the text before the calls; finish stays length (the fork returned it with the raw text as arguments)"
   },
   {
    "id": "broken-args-not-json",

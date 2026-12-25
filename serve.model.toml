@@ -23,15 +23,15 @@ dflash2 = ""
 dflash2_config = ""
 
 [server]
-# the memory floors (plan.md §7, boss 12-18: admission 3, hard 2 — DeepSeek-V4.1 1.0.2's): below memory_floor_gib new
+# the memory floors (admission 3, hard 2 — DeepSeek-V4.1 1.0.2's): below memory_floor_gib new
 # requests wait (then 503); below memory_hard_floor_gib 503 at once and no new step graphs; the start's post-load check
 # (engine kv_pool_init): MemAvailable after the pool − the step graphs up to model.graph_cap − rank 0's HTTP process −
 # a dip ≥ the hard floor on each rank, else the start stops
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
 # after a minute with nothing running or waiting the engine lets go of what serving took beyond its warm-up (step and
-# draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the boss's
-# rule 12-18: an idle server is back at its memory after start
+# draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the rule:
+# an idle server is back at its memory after start
 memory_idle_reclaim_s = 60
 # a planned checkpoint inside a prompt fill is saved inside it (serve.toml server.checkpoint_inside; the binding's
 # fill_ckpt, at a multiple of 64 — the indexer keys' 64-token rows — every GDP core call split there, its state copied
@@ -39,7 +39,7 @@ memory_idle_reclaim_s = 60
 # P146's len − 1024 point — C–D 12-18, one load, off / on by request, engine calls slot reset → first token: 8K
 # 1,348–1,354 → 1,245–1,246 ms, 16K 2,419–2,491 → 2,306–2,345 ms; restored there + the rest: the cold read's logits
 checkpoint_inside = true
-# boss 12-18: 16 requests at once and a KV pool of about 20M tokens. The pool costs ≈ 3.0 KB a token on each node
+# 16 requests at once and a KV pool of about 20M tokens. The pool costs ≈ 3.0 KB a token on each node
 # (DSA KV 528 B + index key 132 B × 8 layers, half the positions a rank, + the MTP layer's: S4 measured 67.3 GiB =
 # 24.05M tokens), so 56 GiB ≈ 20M tokens; with the engine (rank 0 ≈ 36.4 GiB incl. the vision tower) and 16 slots'
 # GDP states and 16-row records (≈ 35 MiB each) rank 0 has ≈ 20 GiB available at ready (C–D 12-18, the served defaults)
@@ -64,7 +64,7 @@ idx_ws_mib = 512
 copy_rows = 16
 # OpenAI predicted outputs (common decode.prediction, default off): a request's `prediction` text is a second copy
 # source beside the slot's history for P168's copy rounds — the target verifies, so the reply's tokens are the same
-# with or without the field; not part of the cache key. On, as DeepSeek-V4.1 (the boss's 12-17 decision for the P168
+# with or without the field; not part of the cache key. On, as in DeepSeek-V4.1 (the setting for the P168
 # engines).
 prediction = true
 
@@ -94,7 +94,7 @@ budget_max = 0
 # "decode.block" = "draft.block"
 
 [world.1.server]
-# world 1 (one GB10, every tensor whole; boss 12-19): 8 requests at once and a pool that leaves ≈ 20 GiB available
+# world 1 (one GB10, every tensor whole): 8 requests at once and a pool that leaves ≈ 20 GiB available
 # at ready, like Glimmer's TP1 — the pool costs ≈ 5.6 KB a token on the one node (every position: DSA + index keys + MTP,
 # 5,940 B), so 31 GiB ≈ 5.57M tokens; the engine at world 1 is ≈ 62.5 GiB (B 12-19, ENGINE_GIB_W1) and the uncapped pool
 # left 10.8 GiB at ready (39.7 GiB, 7.13M tokens) → 31 GiB leaves ≈ 20 GiB (B 12-19, the completion run: 15,872 chunks
