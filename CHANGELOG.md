@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.3 — 2026-12-26
+- common: library additions for the Hy4.1 engine (INT4 W4A8 experts, e8 re-round FP8 GEMM, 12-bit linear prefill/glu/bias/f32, vit head_dim 72), all default off; chat template path read at call time
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.2 — 2026-12-25
 - TP1: DFlash-2's own round-cost table at world 1 (`server/model.py` `DFL_VERIFY_MS_W` / `DFL_REST_MS_W`; one GB10 alone, DFlash-2 every round with all 15 drafts verified: the verify step 29.73 → 48.98 ms at 1 … 16 rows for one sequence, 36.80 → 81.26 ms at 1 … 16 rows a sequence for four, the rest of a round 4.32 / 7.29 ms) in place of TP2's — DFlash-2's verify lengths and the round chooser at TP1 now weigh its own costs. Against the MTP alone on the same replies (one GB10, the round profiler at 8K, the served sampling, 288 / 144 rounds an arm; 1 / 4 at once): prose −2.5 % / +1.9 %, code +9.1 % / +16.0 %, Korean prose +6.0 % / −2.6 % — every cell within one standard error of the MTP or above it (the MTP against itself −4 … +6 %), so DFlash-2 and the chooser stay on at TP1
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
