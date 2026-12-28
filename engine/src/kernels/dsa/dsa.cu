@@ -17,6 +17,7 @@
 #include "kernels/idxsel/score.cuh"
 #include "kernels/idxsel/kwrite.cuh"
 #include "kernels/idxsel/csel2.cuh"
+#include "kernels/idxsel/rsplit.cuh"  // P4820 dsa_rsplit: the row's whole list from the two shares
 #include "kernels/latent/keyfmt.cuh"
 #include "kernels/latent/pf.cuh"
 #include "model/patches.h"
@@ -132,7 +133,15 @@ struct MqaP {
   DsaOut out;
   int M, G;
   float* ws;
+  const uint8_t* stage = nullptr;  // P4820 dsa_rsplit (MqaPolT RS): the peer's rows by its local index (dsa.h)
 };
+// P4820: a listed token's code in the row split — this rank's cache row, or the peer's local index with kRsPeer set
+constexpr int kRsPeer = int(kRsCacheRows);
+__device__ __forceinline__ int rs_code(const MqaP& P, int slot, int t) {
+  if (t < 0) return -1;
+  if (dsa_owner(t, P.c.nrank) == P.c.rank) return int(kv_row(P.c, slot, t));
+  return kRsPeer | dsa_local(t, P.c.nrank);
+}
 __device__ __forceinline__ void mqa_store2(const MqaP& P, int r, int h, int d, float x0, float x1) {
   const size_t col = (size_t)h * kDsaDim + d;
   if (P.out.part) {
@@ -147,7 +156,9 @@ __device__ __forceinline__ void mqa_lse(const MqaP& P, int r, int h, float m, fl
   if (P.out.lse) P.out.lse[(size_t)r * P.out.ldl + h] = m == -INFINITY ? -INFINITY : __fadd_rn(m, log2f(l));
 }
 
-struct MqaPol {
+// RS (P4820 dsa_rsplit): every listed token — the codes rs_code's, a peer code's key in the stage; the same arithmetic
+template <bool RS = false>
+struct MqaPolT {
   using Params = MqaP;
   struct Row {
     int slot, nv;  // the row's sequence slot, its valid list entries
@@ -166,9 +177,12 @@ struct MqaPol {
   __device__ __forceinline__ static int width(const MqaP& P, const Row&) { return P.ld; }
   __device__ __forceinline__ static int code(const MqaP& P, const Row& rw, int r, int i) {
     const int t = i < rw.nv ? __ldg(P.list + (size_t)r * P.ld + i) : -1;
+    if constexpr (RS) return rs_code(P, rw.slot, t);
     return int(kv_row(P.c, rw.slot, t));
   }
   __device__ __forceinline__ static const void* key(const MqaP& P, const Row&, int code) {
+    if constexpr (RS)
+      if (code & kRsPeer) return P.stage + (size_t)(code & (kRsPeer - 1)) * kDsaRow;
     return P.c.kv + (size_t)code * kDsaRow;
   }
   __device__ __forceinline__ static const void* dummy(const MqaP& P) { return P.q; }
@@ -176,7 +190,7 @@ struct MqaPol {
     return P.q + (size_t)r * P.ldq + (size_t)head * kDsaDim;
   }
   __device__ __forceinline__ static void expand(bf16* row, int lane) {
-    latent::kf::fp8x128f_expand<(latent::dec::row_stride<MqaPol>() * 2 - kDsaRow)>(row, lane);
+    latent::kf::fp8x128f_expand<(latent::dec::row_stride<MqaPolT>() * 2 - kDsaRow)>(row, lane);
   }
   // decode, G = 1: o / l (no keys: 0) and the lse
   __device__ __forceinline__ static void dec_head(const MqaP& P, int r, int hs, int h, float m, float l, float& a,
@@ -201,6 +215,7 @@ struct MqaPol {
   __device__ __forceinline__ static void window(const MqaP&, const Row&, int& st, int& nk) { st = 0, nk = 0; }
   __device__ __forceinline__ static int pf_code(const MqaP& P, const Row& rw, int r, int i) {
     const int t = i < rw.nv ? __ldcs(P.list + (size_t)r * P.ld + i) : -1;
+    if constexpr (RS) return rs_code(P, rw.slot, t);
     return int(kv_row(P.c, rw.slot, t));
   }
   __device__ __forceinline__ static float pf_head(const MqaP& P, int r, int hs, int h, float m, float l, float rp) {
@@ -211,6 +226,8 @@ struct MqaPol {
     mqa_store2(P, r, 16 * hs + h, d, x0, x1);
   }
 };
+using MqaPol = MqaPolT<false>;
+using MqaPolRs = MqaPolT<true>;  // P4820: the prefill forms over every listed token
 static_assert(latent::dec::row_stride<MqaPol>() == 2 * kDsaDim + 8 && latent::dec::threads<MqaPol>() == 128,
               "the expanded [K | V] row of 512 values, one 16-head group");
 static_assert(latent::dec::row_stride<MqaPol>() * 2 - kDsaRow == 512, "an FP8 row in the slot's upper bytes");
@@ -255,11 +272,11 @@ int g_path = -1;              // tests (idx_force_path)
 int g_pf_form = -1;           // tests (dsa_pf_form)
 
 // P2970 dsa_pfm: k_pfr (pf.cuh) with NB raw tile buffers, MINB CTAs an SM
-template <int NB, int MINB>
+template <int NB, int MINB, class Pol = MqaPol>
 void pfr_launch(const MqaP& P, int M, cudaStream_t s) {
   constexpr size_t smem = sizeof(latent::pfr::Smem<NB>);
   static bool attr = false;
-  auto* k = latent::k_pfr<MqaPol, NB, MINB>;
+  auto* k = latent::k_pfr<Pol, NB, MINB>;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
     attr = true;
@@ -484,22 +501,27 @@ __global__ void __launch_bounds__(128) k_thr_win(const DsaCand* __restrict__ can
   if (lane == 0) *reinterpret_cast<int2*>(xr + kThrLU) = make_int2(L, U);
 }
 // CTA per row (256 threads): k0 = L + #{k ∈ (L, U] : P(k)}, this rank's share k_r and threshold T (its k_r-th largest
-// key, in its window), its list's entries ≥ T in token order
+// key, in its window), its list's entries ≥ T in token order. REC (P4820 dsa_rsplit): also that share as this rank's
+// record at the row's kRsSrc (rsplit.cuh; dense rows: the count — k_rs_merge makes those rows itself)
+template <bool REC = false>
 __global__ void __launch_bounds__(256) k_thr_pick(const DsaCand* __restrict__ cand, const uint8_t* __restrict__ x,
                                                   long ldx, const DsaSeq* __restrict__ seqs, int B, int rank,
                                                   int nrank, int* __restrict__ idx, int* __restrict__ cnt) {
   __shared__ int wc[8];
   const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   int* orow = idx + (size_t)row * kDsaLd;
+  uint8_t* rec = REC ? const_cast<uint8_t*>(x) + (size_t)row * ldx + kRsSrc : nullptr;
   const int p = idxsel::row_pos(seqs, B, row);
   if (p < 0) {
     if (tid == 0) cnt[row] = 0;
+    if (REC && tid == 0) idxsel::rs::rec_count(rec, 0);
     return;
   }
   if (p + 1 <= kK) {  // dense: this rank's tokens of 0 … p
     const int own = idxsel::local_count<DsaRule>(p + 1, rank, nrank);
     for (int u = tid; u < own; u += 256) orow[u] = idxsel::global<DsaRule>(u, rank, nrank);
     if (tid == 0) cnt[row] = own;
+    if (REC && tid == 0) idxsel::rs::rec_count(rec, own);
     return;
   }
   const uint8_t* xr = x + (size_t)row * ldx;
@@ -539,8 +561,12 @@ __global__ void __launch_bounds__(256) k_thr_pick(const DsaCand* __restrict__ ca
   for (int v = 0; v < w; v++) pre += wc[v];
 #pragma unroll
   for (int r = 0; r < 8; r++)
-    if (gs[r] >= 0) orow[pre++] = gs[r];
+    if (gs[r] >= 0) {
+      if constexpr (REC) idxsel::rs::rec_put(rec, pre, dsa_local(gs[r], nrank));
+      orow[pre++] = gs[r];
+    }
   if (tid == 0) cnt[row] = kr;
+  if (REC && tid == 0) idxsel::rs::rec_count(rec, max(kr, 0));
 }
 
 }  // namespace
@@ -703,10 +729,37 @@ void idx_thr_window(const DsaCand* cand, uint8_t* x, long ldx, int M, int rank, 
   k_thr_win<<<cdiv(M, 4), 128, 0, s>>>(cand, x, ldx, M, rank);
 }
 void idx_thr_pick(const DsaCand* cand, const uint8_t* x, long ldx, const DsaSeq* seqs, int B, int M, int rank,
-                  int nrank, int* idx, int* cnt, cudaStream_t s) {
+                  int nrank, int* idx, int* cnt, cudaStream_t s, bool rec) {
   if (M <= 0) return;
   if (nrank != 2) qlog::fail("dsa", "thr_pick: two ranks (%d)", nrank);
-  k_thr_pick<<<M, 256, 0, s>>>(cand, x, ldx, seqs, B, rank, nrank, idx, cnt);
+  if (rec) k_thr_pick<true><<<M, 256, 0, s>>>(cand, x, ldx, seqs, B, rank, nrank, idx, cnt);
+  else k_thr_pick<false><<<M, 256, 0, s>>>(cand, x, ldx, seqs, B, rank, nrank, idx, cnt);
+}
+
+// ---- P4820 dsa_rsplit (dsa.h) ----------------------------------------------------------------------------------------
+void dsa_rs_merge(int* idx, int* cnt, const uint8_t* x, long ldx, const DsaSeq* seqs, int B, int r0, int rows, int rank,
+                  cudaStream_t s) {
+  static_assert(kRsRec == idxsel::rs::rec_bytes<DsaRule>(), "dsa.h's record = rsplit.cuh's");
+  idxsel::rs::merge<DsaRule>(idx, cnt, x + kRsDst + size_t(1 - rank) * kRsRec, ldx, seqs, B, r0, rows, rank, s);
+}
+
+void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const int* slot, int M, DsaKv c,
+                 const uint8_t* stage, bf16* o, long ldo, cudaStream_t s) {
+  if (M <= 0) return;
+  if (ldq % 8 || !o || !stage || c.nrank != 2) qlog::fail("dsa", "attn_rs: ldq %ld, o %p, stage %p, %d ranks", ldq, (void*)o,
+                                                          (const void*)stage, c.nrank);
+  MqaP P;
+  P.q = q, P.ldq = ldq, P.list = idx, P.cnt = cnt, P.ld = kDsaLd, P.nch = kMaxCh, P.slot = slot, P.c = c;
+  P.out = DsaOut{}, P.out.o = o, P.out.ldo = ldo, P.M = M, P.G = 1, P.ws = nullptr, P.stage = stage;
+  // dsa_attn's prefill forms (the same choice) on the RS policy
+  const int form = g_pf_form >= 0 ? g_pf_form : patch::on(patch::dsa_pfm) ? 1 : 0;
+  if (form == 1) return pfr_launch<2, 4, MqaPolRs>(P, M, s);
+  constexpr size_t smem = sizeof(latent::pf::Smem<MqaPolRs, false>);
+  const bool cpa = patch::on(patch::lat_pf_cpa);
+  static bool attr[2] = {false, false};
+  auto* k = cpa ? latent::k_pf<MqaPolRs, false, true> : latent::k_pf<MqaPolRs, false, false>;
+  if (!attr[cpa]) set_smem(k, smem), attr[cpa] = true;
+  k<<<M, latent::pf::threads<MqaPolRs>(), smem, s>>>(P);
 }
 
 size_t dsa_ws_bytes() { return latent::dec::ws_bytes(kPieceRows, kMaxCh); }

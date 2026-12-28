@@ -30,7 +30,7 @@ text): the reply starts in content; [THINK] opens the thinking ([THINK] inside i
 content it is dropped); with tools offered [TOOL_CALLS] starts a call (from the thinking too, which it ends): the name is
 the text up to [ARGS] (or up to a "{", which begins the arguments), the arguments the text up to the next [TOOL_CALLS] or
 the end — no call-end token: a call is complete where the next starts or the reply ends. A call's arguments: sent as
-written (streamed: whole, at the reply's end — below), returned as the first JSON value of the stripped text
+written (streamed: as the fork streams them — below), returned as the first JSON value of the stripped text
 ("{}" when empty, the text when no JSON), typed by the tool's schema (vLLM's coerce_to_schema_type) and dumped again
 only when typing changed a value; ids are 9 letters / digits (MistralToolCall). Without tools [TOOL_CALLS] ends the
 thinking and the call stays text ("[TOOL_CALLS]name[ARGS]{…}", vLLM keeps the special tokens' text then). The
@@ -47,8 +47,17 @@ A call whose arguments are not one JSON object (text that is no JSON, a list, a 
 written, so the call would run with broken arguments — gives no calls: the calls' text as written ("[TOOL_CALLS]name
 [ARGS]…") goes to content after the text before them, finish "stop" (the whole reply's calls, as vLLM's hermes parser
 returns the whole output when it cannot read it). Everything else is the fork's: a name the request does not declare,
-an empty one included, is returned as written (validate_tool_names off). So the calls are held to the reply's end:
-streamed, each call is one delta (id, name, the arguments as written) at the end.
+an empty one included, is returned as written (validate_tool_names off). Not streamed (or one call:
+parallel_tool_calls false / named) the calls are held to the reply's end, each one delta (id, name, the arguments as
+written). Streamed with tools, each call goes out as the fork streams it (common proto/stream.LiveCalls; the fork
+vllm/parser/engine/parser_engine.py _handle_arg_chunk / _emit_name_delta 1062-1088, 1038-1060, mistral.py
+_handle_arg_chunk 930-955, streaming_parser_engine.py _feed_args_char / _flush_safe_args 602-658, finish 296-308): its
+header (id, name as written) with its first argument text, then the arguments as written in pieces as they decode — a
+closing brace / bracket that brings the depth to 0 held until another character follows or the call ends —, nothing
+more at its end (the fork's Mistral config has no arg_converter: its stream sends the text as written, not the typed
+arguments, parser_engine.py _flush_arg_converter 1266-1268); the call itself (its typed arguments) at the reply's end.
+A reply the rules above leave without calls (cut, left open, arguments not one object): no more pieces, a warning, the
+parse's content (Mia's 0048 settle).
 
 P808 tool_grammar (common server/grammar.py, xgrammar in the image): Chat.call_grammar / grammar_vocab give the calls
 in the encoder's spelling — ([TOOL_CALLS] NAME [ARGS] JSON)+ then </s>, [TOOL_CALLS] and [ARGS] their token ids (no
@@ -67,7 +76,7 @@ from dataclasses import dataclass
 from m5n_proto import encoding as enc
 from m5n_proto import tekken
 from proto.glm47 import coerce, schema_types  # vLLM's extract_types_from_schema / coerce_to_schema_type (one port)
-from proto.stream import Detok, qlog
+from proto.stream import Detok, LiveCalls, qlog
 
 # ---- the frame's names (chat.py, proto/render.py; the Jinja path is not used here) ----------------------------------
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
@@ -397,6 +406,7 @@ class _Call:
     def __init__(self):
         self.name, self.args, self.held = "", "", ""
         self.depth, self.instr, self.esc = 0, False, False
+        self.idx = None  # its index once its header went out (live)
 
 
 def _no_constant(name):
@@ -463,6 +473,8 @@ class Parser:
         self.r_hold = ""          # the reasoning's trailing whitespace, held
         self.c_buf = ""           # content held: whitespace only before any other (stream), or all of it (not stream)
         self.c_nonws = False
+        # a streamed reply's calls as the fork streams them: tools offered, not suppressed, more than one call allowed
+        self.live = LiveCalls(self.stream and self.tools is not None and not self.suppress and max_calls is None)
 
     # -- text into the current state
     def _text(self, ev, txt):
@@ -540,7 +552,13 @@ class Parser:
         self._arg_chunk(ev, out)
 
     def _arg_chunk(self, ev, txt):
-        self.calls[-1].args += txt  # (sent whole with the call: _end_call)
+        k = self.calls[-1]
+        k.args += txt  # (not live: sent whole with the call at the reply's end)
+        if txt and self.live.on:  # live: the header with the first text (the fork's _handle_arg_chunk), then pieces
+            if k.idx is None:
+                k.idx = len(self.done)  # (the calls before it each made one call: they are done)
+                self.live.head(ev, k.idx, k.name, call_id())  # (MistralToolCall's 9-character id)
+            self.live.piece(ev, k.idx, txt)
 
     def _start_call(self, ev):
         self.state = "name"
@@ -587,15 +605,22 @@ class Parser:
           validate_tool_names is off (parser_engine_config.py:147, mistral.py:915-919)"""
         done, self.done = self.done, []
         if not whole:
+            self.live.drop("a call left open")
             return [], "", True
         if any(not _object(a) for _, _, _, a in done):
+            self.live.drop("arguments that are not one JSON object")
             return [], self.raw, True
         out = []
         for name, wname, wargs, a in done:
             i = call_id()
-            out.append(("tool_delta", {"index": self.ncall, "id": i, "type": "function",
-                                       "function": {"name": wname, "arguments": wargs}}))
-            out.append(("tool", {"id": i, "type": "function", "function": {"name": name, "arguments": a}}))
+            call = {"id": i, "type": "function", "function": {"name": name, "arguments": a}}
+            if self.live.streamed(self.ncall):  # (its header and text went out as written: the call, its typed
+                # arguments, under the header's id)
+                self.live.tool(out, self.ncall, call, wargs)
+            else:
+                out.append(("tool_delta", {"index": self.ncall, "id": i, "type": "function",
+                                           "function": {"name": wname, "arguments": wargs}}))
+                out.append(("tool", call))
             self.ncall += 1
         return out, "", bool(done)
 

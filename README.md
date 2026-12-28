@@ -96,15 +96,16 @@ code, which does not run on the Spark.
 Spark: 8 at once, ≈ 5.6M tokens.**
 
 ```sh
-git clone https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2.git && cd Mistral-5-Nano-TP1-2
-cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sparks: the worker and its CX7 address too
+git clone https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2.git \
+  && cd Mistral-5-Nano-TP1-2
+cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker, CX7 address
 ./start.sh check   # everything start needs, one line each; nothing is changed
-./start.sh         # two Sparks (TP2): builds the image, finds the cable, starts both, waits for /health
+./start.sh         # two Sparks (TP2): builds the image, finds the cable, starts both
 ./start-tp1.sh     # one Spark (TP1): the same commands, the whole model on this node
-./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
+./stop.sh          # drains, stops the server running here, reports nothing left behind
 ```
 
-**Engine: Plus 1.2.10** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.11** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -130,7 +131,9 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
   on both.
 - **Room to spare.** 63 GB of weights leave a shared KV pool of about 20 million tokens on two Sparks — 16 agents at
   once — and about 5.6 million on one — 8 at once — each up to the full 1M context.
-- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
+- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning; idle
+  conversations' prefixes also kept on NVMe across restarts), the Responses API (Codex CLI, Agents SDK), JSON-schema
+  output, tool calls
   held to the tool's schema by a grammar and parsed with the reasoning on the stream, reasoning efforts mapped onto the
   model's low / high / max.
 - **One command.** `./start.sh` (two Sparks) or `./start-tp1.sh` (one) builds one Docker image, finds the cable when
@@ -219,7 +222,8 @@ on one (1.1.0, the later indexer work in it), with three facts placed at 10 / 50
   nothing is installed on the hosts); with two, **key-based ssh** from the head to the worker.
 - **The whole machine**: no other GPU process — TP2 with the served 56 GiB pool uses about 96 GiB on the head; TP1 about
   66 GiB for the engine and 31 GiB for the pool, ≈ 17 GiB left (with less room the pool is smaller); the
-  checkpoint (63.3 GB), the drafter (1.1 GB) and ~25 GB for the image on each disk.
+  checkpoint (63.3 GB), the drafter (1.1 GB) and ~25 GB for the image on each disk, and up to 64 GiB for the prefix cache
+  (`prefix.disk_gib`, with 20 GiB free beside it).
 
 ## Settings
 
@@ -235,11 +239,23 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `paths.weights` | **required** | The checkpoint's folder (TP2: the same path on both) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` (TP1 `8`) | Requests served at the same time |
+| `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.kv_pool_gib` | `56` (TP1 `31`) | The shared KV pool, GiB a node (≈ 20M tokens; TP1 ≈ 5.6M; `0` = all the room) |
+| `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
+| `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |
+| `prefix.disk_gib` | `64` | Disk a node gives them at most (least recently used out); lower it when the disk is short of room — below this + 20 GiB free the start turns saving off |
+| `prefix.resident_gib` | `-1` (no limit) | KV pool memory idle conversations keep (no memory beyond the pool); lower it when many requests come at once (more pool room, more restores; `0` = an idle conversation goes to disk at once) |
 | `decode.draft` | `true` | Speculative decoding with the MTP layer and the DFlash-2 drafter (`false`: plain decoding) |
 | `patches.dflash2` | `true` | `false`: the MTP alone (nothing of the DFlash-2 drafter loaded) |
 | `paths.dflash2`, `paths.dflash2_config` | beside the checkpoint | The DFlash-2 drafter's `model.safetensors` and `config.json` elsewhere |
+
+Prefixes on disk (`prefix.*`): the conversations' KV is written to each node's own disk (folders `0700`, files `0600`)
+and stays across restarts until the cap pushes it out or you delete `<dir>`; prompts with images or video are not
+saved (read as before); a node's part that is missing, damaged or from another version (weights, engine, patches,
+KV layout) sends every node to a normal prefill. Running requests stay in memory only; an idle conversation stays in the
+KV pool, then in the OS page cache, then on disk. On, it takes 16 MiB of pinned host memory a node out of the KV pool
+(the pool that much smaller; the memory kept free and the floors stay).
 
 `./start.sh --ablit` (`./start-tp1.sh --ablit`) serves the [uncensored variant](#weights): `paths.weights` +
 `-Uncensored` (the folder `tools/ablit.py` makes; the start stops with that command when it is missing). `--set` still
@@ -247,7 +263,29 @@ wins.
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions` (with prompt log-probabilities:
 `echo` + `logprobs`, `prompt_logprobs`, N ≤ 20, not streamed), `/v1/models`, `/tokenize`, `/detokenize`, `/version`,
-`/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
+`/health`, `/metrics` (vLLM's names).
+`/v1/responses` is OpenAI's Responses API on the same chat path — what Codex CLI and the OpenAI Agents SDK send (text,
+images, function / namespace / custom tools and their results, streamed events; `reasoning.effort` is
+`reasoning_effort`, `text.format` is `response_format`). Hosted tools (`web_search`, `mcp`, `code_interpreter`, …) are
+dropped as vLLM drops them: this server runs no tool, the client runs its own. With `store` (default true) a response
+stays in the head's memory for `GET /v1/responses/{id}` and `previous_response_id`, apart for each API key, until a
+restart (`server.responses_store_mib`, `server.responses_store_seconds`). `background: true` answers at once with status
+`queued` and runs the turn after the reply: `GET /v1/responses/{id}` polls it, `POST /v1/responses/{id}/cancel` stops it
+(it needs `store` and no `stream`; 64 at once, 16 an API key, `429` beyond). `truncation: "auto"` is a 400 (a prompt
+past the context is refused). A stream sends `: ping` after 25 s without an event.
+Tool calls stream as the model writes them (chat `tool_calls` deltas, `/v1/responses` `function_call_arguments.delta`),
+as Mistral's own parser streams them: the call's id and name with the first argument text, then the arguments as written,
+in pieces, and the call with its typed arguments at the reply's end under the same id.
+`logit_bias` (vLLM's: added to the logits before the penalties — the speculative rounds' target rows too, so the
+drafts' acceptance keeps the biased distribution) and the reply's log-probabilities (chat `logprobs` / `top_logprobs`,
+`/v1/completions` `logprobs` — with `echo` too —, up to 20 a token; the model's logits before any sampling change,
+vLLM's `raw_logprobs`); `/v1/responses` takes `logit_bias` as sent and `include: ["message.output_text.logprobs"]`
+with `top_logprobs`.
+`response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
+grammar (xgrammar, vLLM's structured-output backend): with thinking on, the thinking stays free and the grammar starts
+after `[/THINK]`. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place of the calls (TensorFold's
+rule); with `required` or a named function it is a 400. vLLM's `stop_token_ids` and `min_tokens` are served too.
+Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
@@ -260,6 +298,8 @@ chat encoder (`server/m5n_proto/encoding.py`) and the image preprocessing (`serv
 `tekken.json` is read from the checkpoint at run time. The model's math is written from Mistral's vLLM fork
 `Mistral5-NemoChonk-Preview` (`16916ca8`, Apache-2.0), used as the reference only. Other sources are listed in
 [NOTICE](NOTICE).
+Responses API: based on the design and tests of
+[PR #2](https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2) by oneES1.
 
 ## License
 

@@ -11,6 +11,9 @@ Mistral 5 Ecosystem Open-Weight License (the checkpoint's): the optional uncenso
   tensors unchanged — a derivative of the checkpoint under its license; not in this repository.
 
 This product includes code ported from or written after:
+  Deepseek-V4.1-1214-TP2 pull request #2 by oneES1 (https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2),
+    Apache-2.0 — the Responses API's design (server/responses.py: the store's size and time bounds, its eviction)
+    and its test scenarios (server/test_sched.py resp); written anew on the chat path, no code copied.
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
     zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
     (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —

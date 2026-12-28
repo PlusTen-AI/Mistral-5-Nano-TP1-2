@@ -19,4 +19,17 @@ LpOut Engine::prompt_lp(int row0, const std::vector<int>& targets, int top) {
   }, row0, targets, top, s_);
 }
 
+// *opt* logit_bias / tok_lp / tok_lp_out (kernels/lp/tok_lp.h): the step's logit rows as step() leaves them — LOG's full
+// rows (world 2: the head's halves gathered; every rank the same rows), or (P812) LOGH's half rows a part verify kept;
+// logit row r is step row lr_[r], its slot rslot_[lr_[r]]. The drafters' heads write their own buffers: never here.
+TokLp& Engine::tok_lp() {
+  if (!tl_) tl_ = std::make_unique<TokLp>(c_.slots, c_.logit_rows, kVocab, vocab_r_, c_.rank * vocab_r_);
+  return *tl_;
+}
+
+LpOut Engine::tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top) {
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, vocab_r_, c_.rank * vocab_r_);
+  return tok_lp().records(*lp_, rows, targets, top, s_);
+}
+
 }  // namespace PLUS_NS

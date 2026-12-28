@@ -243,7 +243,7 @@ EXTRA_FILES = (
 
 
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).
-ENGINE_GIB = 34.1    # rank 0 at a 4096-row chunk, 1M context: the S3 gate's MemAvailable drop at start (12-18: rank 0
+ENGINE_GIB = 34.1 + 0.258  # (+ P4820 dsa_rsplit's TP2 stage, 264 MiB a rank, 12-28) rank 0 at a 4096-row chunk, 1M context: the S3 gate's MemAvailable drop at start (12-18: rank 0
                      # 115.09 → 79.71 = 35.38 GiB, rank 1 32.82 — chunk 8192, 512 logit rows, 2 slots, MTP on, pool
                      # 0.10 GiB) less the 512 logit rows' 0.73 GiB and the pool, 4 slots' GDP state, the 8192-row
                      # buffers' half (−1.12), the vision call buffers not in donors (+0.28), the 1M indexer workspace
@@ -339,3 +339,7 @@ REUSE_SHORT = 0    # no generation prompt: the first prompt ends at [/INST] and 
 # the tokens a plain answer generates beside its text and its end token, hidden by the parser (usage counts them, as
 # vLLM): 0 when the generation prompt opens the answer
 ANSWER_FRAME = 0
+
+# [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
+# own (a cold prompt's tok/s, TP2 128K, README)
+PREFIX_PREFILL_TPS = 7667

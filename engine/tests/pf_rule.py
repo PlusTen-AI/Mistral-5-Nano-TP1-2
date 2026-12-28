@@ -16,7 +16,7 @@ import json
 import os
 import re
 
-PF_RULE = ("gdp_pf_chunk",)
+PF_RULE = ("gdp_pf_chunk", "dsa_rsplit")  # (P4820: the DSA prompt rows in one pass over the whole list)
 REF_CHANGE = ("gdp_pf_chunk",)  # P2966: the reference made with m5n_ref.py --gdp-pf frost
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFS = os.path.join(HERE, "..", "src", "model", "patches.def")

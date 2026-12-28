@@ -161,7 +161,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     } else {
       v.slot_rows = long((c_.ctx + kSlack) / W + 2 * kDsaPage), k.slot_blocks = v.slot_rows / 64;
     }
+    // P4820: the row split codes a cache row below kRsCacheRows (dsa.cu rs_code); the pair's only
+    if (W != 2 || long(c_.slots) * v.slot_rows >= kRsCacheRows || c_.max_rows > kRsMaxPos) rs_ok_ = false;
   }
+  if (rs_ok_ && patch::on(patch::dsa_rsplit)) rs_alloc();  // (P4820: before the server's pool; else at its first step)
   hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
   d_vrows_ = dmalloc<int>(c_.max_rows);  // (vision: a prompt step's given rows)
   {
@@ -171,6 +174,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     CUDA_CHECK(cudaMemcpy(d_iota_, io.data(), io.size() * 4, cudaMemcpyHostToDevice));
   }
   hold_pos_.assign(c_.slots, -1);
+  kv_gen_.assign(c_.slots, 0);
   cache_->flush = [this](const std::vector<int>& sl, cudaStream_t) { flush_gdp(sl); };
   {  // the GDP state / record tables [layer][slot]
     const int S = c_.slots;
@@ -242,7 +246,7 @@ Engine::~Engine() {
   gemm_ws_free(gws_);
   if (msc_) moe_scratch_free(msc_);
   if (ecnt_) cudaFree(ecnt_);
-  for (void* p : {(void*)hold_, dsa_ws_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
+  for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
                   (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
     if (p) cudaFree(p);
   if (b_) {
@@ -360,6 +364,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   mtp_before_step(ids, pos, slot, ss, verify);
   // the step's host arrays
   M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
+  vpart_ = verify && spec && spec->part_only;  // P812: the round's accept from the parts (target() part)
   ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
   maxpos_ = pos_bucket(mp, c_.ctx + kSlack);
   rslot_.resize(M), dseq_.resize(B), npend_.assign(B, 0);
@@ -383,6 +388,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   R_ = int(lr_.size());
   if (dfl_) dfl_segs(pos, slot, ss, prefill);  // (P3301: the step's context rows for the drafter — layer.cc draft.ctx)
   run_step();
+  tok_tail();  // *opt* logit_bias / tok_lp: before anything draws from the rows
   ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
   const bool img = nv_ > 0;
   nv_ = 0, vemb_ = nullptr, vrows_.clear();
@@ -398,6 +404,16 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   return b_->LOG;
 }
 
+// *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h; model/lp.cc): the step's logit rows, before anything draws
+// from them — logit row r is step row lr_[r], its slot rslot_[lr_[r]]
+void Engine::tok_tail() {
+  if (!tl_ || tl_->idle() || R_ <= 0) return;
+  std::vector<int> rs(static_cast<size_t>(R_));
+  for (int r = 0; r < R_; r++) rs[size_t(r)] = rslot_.at(size_t(lr_.at(size_t(r))));
+  const bool part = vpart_ && c_.world > 1;
+  tl_->tail(part ? b_->LOGH : b_->LOG, part ? vocab_r_ : kVocab, R_, rs.data(), part, s_);
+}
+
 void Engine::put_logits(const float* rows, int R) {
   if (R < 1 || R > c_.logit_rows) qlog::fail("step", "%d logit rows given (≤ %d)", R, c_.logit_rows);
   if (rows != b_->LOG)
@@ -405,8 +421,58 @@ void Engine::put_logits(const float* rows, int R) {
   R_ = R;
 }
 
+// ---- P4820 dsa_rsplit (dsa.h; layer.cc dsa.ctx / dsa.kv / dsa.lx / dsa.attn — Mistral 5 Flash's form) ---------------
+// The stages: every DSA layer's peer rows of one slot, [kDsaLayers][kRsStageRows][528] (Nano 264 MiB). Made at init
+// with the patch on (before the server's pool), else at the first row-split step — on every rank or on none.
+bool Engine::rs_alloc() {
+  if (rs_stage_) return true;
+  if (rs_tried_ || !rs_ok_) return false;
+  rs_tried_ = true;
+  const size_t bytes = size_t(kDsaLayers) * kRsStageRows * kDsaRow;
+  void* p = nullptr;
+  if (cudaMalloc(&p, bytes) != cudaSuccess) (void)cudaGetLastError(), p = nullptr;
+  const auto ok = all_ranks(*comm_, p ? 1.f : 0.f, s_);
+  if (!(ok[0] > 0.f && ok[1] > 0.f)) {
+    if (p) cudaFree(p);
+    qlog::warn("model", "rank %d · P4820 dsa_rsplit: no room for its stages (%.0f MiB) — the position split stays",
+               c_.rank, bytes / double(1 << 20));
+    return false;
+  }
+  rs_stage_ = static_cast<uint8_t*>(p);
+  qlog::info("model", "rank %d · P4820 dsa_rsplit stages %.0f MiB", c_.rank, bytes / double(1 << 20));
+  return true;
+}
+// dsa.ctx's collective: the peer's rows of positions [rs_from_, rs_p0_) of slot rs_slot_ (whole 512-position page
+// pairs a … e − 1) → layer di's stage at their local index — one row all-gather of 256-row pages, this rank's own slot
+// in place (its cache rows: core/comm writes nothing there), the peer's slot the stage. A page past rs_p0_'s rows holds
+// this step's tokens: their stage rows are written after it by this rank's dsa.kv (ordered: both write HSP).
+int Engine::rs_gather(int di, bool async, cudaStream_t s) {
+  const int a = rs_from_ / 512, e = (rs_p0_ + 511) / 512;
+  if (e <= a) return -1;
+  const DsaKv& kv = kv_.at(di);
+  if (kv.table) qlog::fail("model", "P4820: a paged DSA cache (one slot's rows contiguous expected)");
+  const long long w = 256LL * kDsaRow;
+  uint8_t* own = kv.kv + (size_t(rs_slot_) * kv.slot_rows + size_t(a) * 256) * kDsaRow;
+  uint8_t* st = rs_stage(di) + size_t(a) * w;
+  const long long d = (long long)(reinterpret_cast<uintptr_t>(st) - reinterpret_cast<uintptr_t>(own));
+  const AgPiece pc = c_.rank == 0 ? AgPiece{own, own, w, w, 0, d, int(w)} : AgPiece{own, st, w, w, 0, -d, int(w)};
+  if (async) return comm_->all_gather_rows_async(&pc, 1, e - a, s);
+  comm_->all_gather_rows(&pc, 1, e - a, s);
+  return -1;
+}
+
 void Engine::run_step() {
   const int M = M_, B = B_;
+  // P4820 dsa_rsplit: a one-sequence prompt step's rows below kRsMaxPos take the DSA row split (a prefill rule: chosen
+  // by the step kind and each row's position, never by M — a row's bits whatever chunk it falls in)
+  rs_on_ = false;
+  if (c_.world == 2 && prefill_ && B == 1 && pos_[0] < kRsMaxPos && patch::on(patch::dsa_rsplit) && rs_alloc()) {
+    const int sl = slot_[0];
+    rs_on_ = true, rs_slot_ = sl, rs_p0_ = pos_[0];
+    rs_split_ = int(std::min<long>(M, kRsMaxPos - pos_[0]));
+    rs_from_ = rs_have_slot_ == sl && rs_have_gen_ == kv_gen_[sl] ? int(std::min<long>(rs_have_, pos_[0])) : 0;
+    rs_have_slot_ = -1;  // (the stages as this step leaves them: set after it)
+  }
   // the scheduling: decode path (graph parts, prefetch), prefill lanes, else the eager table
   enum { kEager, kDec, kLanes } mode = kEager;
   PMode pm;
@@ -435,6 +501,12 @@ void Engine::run_step() {
       if (patch::on(patch::gdp_pf_chunk) && lanes_.n() >= 2) {  // P2966: the lanes' bounds on the GDP chunk grid
         for (int k = 1; k < lanes_.n(); k++) lanes_.b[k] -= (pos_[0] + lanes_.b[k]) % kGdpGrid;  // (a cut elsewhere
         if (sp && !lanes_.even()) sp = false, lanes_.odd_last = false;  // changes its bits; odd rows: no SP)
+      }
+      if (rs_on_ && rs_split_ < M && lanes_.n() >= 2) {  // P4820: a lane boundary at the split (a lane in it or not)
+        std::vector<int>& v = lanes_.b;
+        if (std::find(v.begin(), v.end(), rs_split_) == v.end()) v.insert(std::upper_bound(v.begin(), v.end(), rs_split_), rs_split_);
+        if (lanes_.n() > kMaxLanes) lanes_.clear();
+        else if (sp && !lanes_.even()) sp = false, lanes_.odd_last = false;
       }
       if (lanes_.n() >= 2)  // (P261: the SP ops are layer.cc's kSpOps)
         mode = kLanes, pm.lanes = &lanes_, pm.sp = sp;
@@ -502,11 +574,12 @@ void Engine::run_step() {
   prog_.set_row(b_->bSF, long(patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
   const auto& P = prog_.plan(M, pm);
   if (graph) {
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_)},
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_)},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
   }
+  if (rs_on_) rs_have_slot_ = rs_slot_, rs_have_gen_ = kv_gen_[rs_slot_], rs_have_ = rs_p0_ + rs_split_;
   const auto c = prog_.count(P);
   char b[256];
   std::snprintf(b, sizeof b, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,
@@ -553,19 +626,20 @@ void Engine::reset(int slot) {
   if (slot < 0 || slot >= c_.slots) qlog::fail("reset", "slot %d", slot);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   cache_->reset(slot, s_);
-  hist_[slot] = 0, hold_pos_[slot] = -1;
+  hist_[slot] = 0, hold_pos_[slot] = -1, kv_gen_[slot]++;
   drop_mrows(slot);
 #if M5N_MTP
   if (mtp_) mtp_->reset(slot);
 #endif
   if (dfl_) dby_[size_t(slot)] = -1, dforced_[size_t(slot)] = 0;
+  if (tl_) tl_->clear(slot);  // (logit_bias / tok_lp: reset clears them)
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }
 
 void Engine::set_history(int slot, long n) {
   if (slot < 0 || slot >= c_.slots || n < 0 || n > c_.ctx) qlog::fail("history", "slot %d at %ld", slot, n);
   if (cache_->rec_pending(k_gdp_, slot)) flush_gdp({slot});
-  hist_[slot] = n, hold_pos_[slot] = -1;
+  hist_[slot] = n, hold_pos_[slot] = -1, kv_gen_[slot]++;
   drop_mrows(slot);
 }
 
@@ -723,6 +797,18 @@ SpecTarget Engine::target() {
     mrows_open_ = false;
     if (draft) draft(q);
   };
+  if (patch::on(patch::dist_sample)) {  // P812: the accept from this rank's vocabulary half (the head's LOGH)
+    t.part = [this]() { return SpecTarget::Part{b_->LOGH, vocab_r_, c_.rank * vocab_r_, vocab_r_}; };
+    t.full = [this]() -> const float* {
+      const long hw = long(kVocabHalf) * 4;
+      const AgPiece pp{b_->LOGH, b_->LOG, hw, 2 * hw, 0, hw, int(hw)};
+      comm_->all_gather_rows(&pp, 1, R_, s_);
+      return b_->LOG;
+    };
+    t.xchg = [this](const void* a, void* b, size_t n) {
+      comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
+    };
+  }
   return t;
 }
 
@@ -786,12 +872,20 @@ void Engine::ci_copy(int gl, cudaStream_t s) {
 long Engine::ckpt_restore(int slot, int id) {
   const long q = cache_->ckpt_restore(slot, id, hist_.at(slot), s_);
   if (q < 0) return q;
-  hist_[slot] = q, hold_pos_[slot] = -1;
+  hist_[slot] = q, hold_pos_[slot] = -1, kv_gen_[slot]++;
   drop_mrows(slot);
 #if M5N_MTP
   if (mtp_) mtp_->rewind(slot, q);
 #endif
   return q;
+}
+void Engine::disk_placed(int dst, long q) {
+  if (dst < 0 || dst >= c_.slots || hist_.at(dst)) qlog::fail("prefix", "placed: slot %d holds %ld positions", dst, hist_.at(dst));
+  hist_[dst] = q, hold_pos_[dst] = -1, kv_gen_[dst]++;
+  drop_mrows(dst);
+#if M5N_MTP
+  if (mtp_) mtp_->reset(dst, q);
+#endif
 }
 long Engine::ckpt_share(int dst, int id) {
   const int src = cache_->ckpt_slot(id);
@@ -799,7 +893,7 @@ long Engine::ckpt_share(int dst, int id) {
   if (hist_.at(dst)) qlog::fail("ckpt", "share: slot %d holds %ld positions (reset it first)", dst, hist_[dst]);
   const long q = cache_->ckpt_share(dst, id, hist_.at(src), s_);
   if (q < 0) return q;
-  hist_[dst] = q, hold_pos_[dst] = -1;
+  hist_[dst] = q, hold_pos_[dst] = -1, kv_gen_[dst]++;
   drop_mrows(dst);
 #if M5N_MTP
   if (mtp_) mtp_->reset(dst, q);

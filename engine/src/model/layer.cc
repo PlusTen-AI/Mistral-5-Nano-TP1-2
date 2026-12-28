@@ -85,6 +85,8 @@ void Engine::build_program() {
   b.bHEAD = p.buf("HEAD", b.HR, 0);
   b.bKV = p.buf("kv", nullptr, 0, true, true), b.bKEYS = p.buf("keys", nullptr, 0, true, true);
   b.bGDP = p.buf("gdp", nullptr, 0, true, true);
+  // P4820 dsa_rsplit: a DSA layer's stage (the peer's rows of the slot a row-split step attends: model.h rs_stage_)
+  b.bHSP = p.buf("HSP", nullptr, 0, true, true);
   if (b.TAP) b.bTAP = p.buf("TAP", b.TAP, long(kDflTapsW) * 2);  // (P3301: the second drafter's taps)
 
   // ---- step-time views
@@ -248,7 +250,41 @@ void Engine::build_program() {
   };
 
   // ---- DSA mixer (8 blocks; kernels/dsa, dsa.md's order)
+  // P4820 dsa_rsplit (model.h rs_on_; Mistral 5 Flash's form): this call's rows in the row split (from c.r0: the step's
+  // rows below rs_split_ — a lane holds such rows only or none, run_step cuts a lane there), and the rows this rank
+  // attends of them: its SP part of a lane (P261), else every one (eager: both ranks every row — wo reads every row)
+  auto rs_n = [this](const PCtx& c) { return rs_on_ ? std::clamp(rs_split_ - c.r0, 0, c.n) : 0; };
+  auto rs_rows = [this](const PCtx& c, int ns, int& r0, int& n) {
+    r0 = c.r0, n = ns;
+    if (c.lane >= 0 && rwp_step_) {
+      const int h = (c.n + 1) / 2;
+      r0 = c.r0 + c.rank * h, n = std::max(0, std::min(h, ns - c.rank * h));
+    }
+  };
+  // dsa.attn's partial gather of a call's rows from c.r0 + ns (P4820: past the split's rows; else ns 0)
+  auto part_pieces = [this](const PCtx& c, int ns, AgPiece* pc) {
+    Bufs& b = *b_;
+    const long pr = 4096L * 4, lr = 16L * 4;
+    const size_t r = size_t(c.r0) + ns;
+    pc[0] = AgPiece{b.PART + r * 4096, b.PART2 + r * 8192, pr, 2 * pr, 0, pr, int(pr)};
+    pc[1] = AgPiece{b.LSE + r * 16, b.LSE2 + r * 32, lr, 2 * lr, 0, lr, int(lr)};
+    return 2;
+  };
   auto dsa_ops = [&](std::vector<POp>& v) {
+    if (!solo) {  // P4820: the peer's rows of positions rs_from_ … rs_p0_ − 1 (the stage lacks them) → this layer's
+                  // stage, once a step (the first lane), hoisted under the previous FFN front; no collective unless the
+                  // patch is on, none in decode plans (rs_gather: model.cc)
+      POp o = op("dsa.ctx", {}, {}, Rows::kCols);
+      o.coll.kind = PColl::kCustom, o.coll.reads = {}, o.coll.writes = {b.bHSP}, o.coll.window = 0;
+      o.coll.need = patch::dsa_rsplit;
+      o.coll.on = [] { return false; };
+      o.coll.custom = [this](const PCtx& c, PComm&, bool async) -> int {
+        if (!rs_on_ || c.r0 != 0) return -1;
+        return rs_gather(W_.blocks[c.layer].di, async, c.s);
+      };
+      o.hoist = true;
+      v.push_back(o);
+    }
     {
       POp o = op("dsa.qkv", {b.bAQ, b.bAQS}, {b.bQKV}, Rows::kRep);
       o.run = [=](const PCtx& c) {
@@ -261,11 +297,16 @@ void Engine::build_program() {
       v.push_back(o);
     }
     {
-      POp o = op("dsa.kv", {b.bQKV}, {b.bKV}, Rows::kRep);
+      POp o = op("dsa.kv", {b.bQKV}, {b.bKV, b.bHSP}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const bf16* k = R0(c, b.QKV, kQkvN) + 4096;
-        dsa_kv_store(k, kQkvN, k + 256, kQkvN, d_rslot_ + c.r0, d_pos_ + c.r0, c.n, kv_.at(BW(c.layer).di), c.s);
+        const DsaKv& kv = kv_.at(BW(c.layer).di);
+        dsa_kv_store(k, kQkvN, k + 256, kQkvN, d_rslot_ + c.r0, d_pos_ + c.r0, c.n, kv, c.s);
+        // P4820: the split's rows also into the stage at the peer's local index (its tokens: the peer's writer's bytes)
+        if (const int ns = rs_n(c))
+          dsa_kv_store(k, kQkvN, k + 256, kQkvN, d_rslot_ + c.r0, d_pos_ + c.r0, ns,
+                       dsa_kv_peer(kv, rs_stage(BW(c.layer).di)), c.s);
       };
       v.push_back(o);
     }
@@ -422,9 +463,9 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const SV q = sv(c);
-        if (thr(c)) {
+        if (thr(c)) {  // (P4820: the share's record too — dsa.lx exchanges it)
           idx_thr_pick(R0(c, b.CAND, kDsaLd), thr_x(c), kThrRow, q.dseq, q.B, c.n, c.rank, 2, R0(c, b.IDX, kDsaLd),
-                       b.CNT + c.r0, c.s);
+                       b.CNT + c.r0, c.s, rs_n(c) > 0);
           return;
         }
         idx_merge(b.CAND2 + size_t(2) * c.r0 * kDsaLd, 2, q.dseq, q.B, c.n, R0(c, b.IDX, kDsaLd), b.CNT + c.r0, c.s);
@@ -436,25 +477,67 @@ void Engine::build_program() {
       v.push_back(o);
     }
     {
-      // all 16 heads over the selected tokens this rank owns → fp32 partial + lse; both ranks' gathered (rank order)
-      POp o = op("dsa.attn", {b.bQKV, b.bIDX, b.bKV}, {b.bPART}, Rows::kHeads);
+      // P4820 (prompt rows in the split, P2971's share in a lane): this rank's record of each row ↔ the peer's — an
+      // exchange (P261: a rank gets the peer's records of its own part's rows), else every row's; nothing otherwise
+      POp o = op("dsa.lx", {}, {}, Rows::kHeads);
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bCAND2}, o.coll.writes = {b.bCAND2};
+      o.coll.need = patch::dsa_rsplit;
+      o.coll.on = [] { return false; };
+      o.coll.custom = [this, thr, thr_x, rs_n](const PCtx& c, PComm& cm, bool async) -> int {
+        if (!rs_n(c) || !thr(c)) return -1;
+        uint8_t* x = thr_x(c);
+        const AgPiece pc{x + kRsSrc, x + kRsDst, kThrRow, kThrRow, 0, kRsRec, kRsRec};
+        return rwp_step_ ? cm.exchange_rows(&pc, 1, c.n, c.s, async) : cm.gather_rows(&pc, 1, c.n, c.s, async);
+      };
+      v.push_back(o);
+    }
+    {
+      // all 16 heads over the selected tokens this rank owns → fp32 partial + lse; both ranks' gathered (rank order).
+      // P4820: the split's rows — this rank's rows of them (rs_rows) over every listed token → o directly (P2971's
+      // shares merged first); the call's other rows (positions ≥ kRsMaxPos) as before
+      POp o = op("dsa.attn", {b.bQKV, b.bIDX, b.bKV, b.bCAND2, b.bHSP}, {b.bPART, b.bO, b.bIDX}, Rows::kHeads);
       o.causal = true;
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
+        const int ns = rs_n(c);
+        const DsaKv& kv = kv_.at(BW(c.layer).di);
+        if (ns > 0) {
+          int r0, n;
+          rs_rows(c, ns, r0, n);
+          const SV q = sv(c);
+          if (thr(c))
+            dsa_rs_merge(R0(c, b.IDX, kDsaLd), b.CNT + c.r0, thr_x(c), kThrRow, q.dseq, q.B, r0 - c.r0, n, c.rank, c.s);
+          dsa_attn_rs(b.QKV + size_t(r0) * kQkvN, kQkvN, b.IDX + size_t(r0) * kDsaLd, b.CNT + r0, d_rslot_ + r0, n, kv,
+                      rs_stage(BW(c.layer).di), b.O + size_t(r0) * 4096, 4096, c.s);
+        }
+        if (ns == c.n) return;
+        const size_t r = size_t(c.r0) + ns;
         DsaOut out;
-        out.part = R0(c, b.PART, 4096), out.part_bf16 = false, out.ldp = 4096;
-        out.lse = R0(c, b.LSE, 16), out.ldl = 16;
-        dsa_attn(R0(c, b.QKV, kQkvN), kQkvN, R0(c, b.IDX, kDsaLd), b.CNT + c.r0, d_rslot_ + c.r0, c.n,
-                 kv_.at(BW(c.layer).di), out, dsa_ws_, prefill_, c.s);
+        out.part = b.PART + r * 4096, out.part_bf16 = false, out.ldp = 4096;
+        out.lse = b.LSE + r * 16, out.ldl = 16;
+        dsa_attn(b.QKV + r * kQkvN, kQkvN, b.IDX + r * kDsaLd, b.CNT + r, d_rslot_ + r, c.n - ns, kv, out, dsa_ws_,
+                 prefill_, c.s);
       };
       o.coll.kind = PColl::kGather, o.coll.reads = {b.bPART}, o.coll.writes = {b.bPART2};
       o.coll.xchg = patch::dsa_pf_xchg;  // (P2992: dsa.omerge, an SP op, reads PART2 alone — a row exchange)
-      o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {
-        Bufs& b = *b_;
-        const long pr = 4096L * 4, lr = 16L * 4;
-        pc[0] = AgPiece{b.PART + size_t(c.r0) * 4096, b.PART2 + size_t(c.r0) * 8192, pr, 2 * pr, 0, pr, int(pr)};
-        pc[1] = AgPiece{b.LSE + size_t(c.r0) * 16, b.LSE2 + size_t(c.r0) * 32, lr, 2 * lr, 0, lr, int(lr)};
-        return 2;
+      o.coll.off = patch::dsa_rsplit;    // (P4820: dsa.attn.x's in its place)
+      o.coll.pieces = [part_pieces](const PCtx& c, AgPiece* pc) { return part_pieces(c, 0, pc); };
+      v.push_back(o);
+    }
+    {
+      // P4820 on: dsa.attn's gather in every plan (decode too) as a custom one — the same pieces and call (P2992's
+      // exchange in an SP lane plan, as core/program picks it for dsa.attn: lanes + SP + P2992), over the call's rows
+      // outside the split (none: nothing)
+      POp o = op("dsa.attn.x", {}, {}, Rows::kHeads);
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bPART}, o.coll.writes = {b.bPART2};
+      o.coll.need = patch::dsa_rsplit;
+      o.coll.custom = [this, rs_n, part_pieces](const PCtx& c, PComm& cm, bool async) -> int {
+        const int ns = rs_n(c);
+        if (ns >= c.n) return -1;
+        AgPiece pc[2];
+        part_pieces(c, ns, pc);
+        if (c.lane >= 0 && rwp_step_ && patch::on(patch::dsa_pf_xchg)) return cm.exchange_rows(pc, 2, c.n - ns, c.s, async);
+        return cm.gather_rows(pc, 2, c.n - ns, c.s, async);
       };
       v.push_back(o);
     }
@@ -462,9 +545,13 @@ void Engine::build_program() {
       POp o = op("dsa.omerge", {b.bPART2}, {b.bO}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        const float* p0 = R0(c, b.PART2, 8192);
-        const float* l0 = R0(c, b.LSE2, 32);
-        dsa_merge(p0, l0, p0 + 4096, l0 + 16, 8192, 32, false, c.n, 0, kDsaHeads, R0(c, b.O, 4096), 4096, c.s);
+        const int ns = rs_n(c);  // (P4820: the split's rows have o already)
+        if (ns < c.n) {
+          const size_t r = size_t(c.r0) + ns;
+          const float* p0 = b.PART2 + r * 8192;
+          const float* l0 = b.LSE2 + r * 32;
+          dsa_merge(p0, l0, p0 + 4096, l0 + 16, 8192, 32, false, c.n - ns, 0, kDsaHeads, b.O + r * 4096, 4096, c.s);
+        }
         if (tapping(c)) tap("dsa.o", c.layer, b.O, 4096 * 2, {4096}, 0, c.s);
       };
       v.push_back(o);
@@ -731,7 +818,7 @@ void Engine::build_program() {
     o.coll.kind = PColl::kCustom, o.coll.reads = {b.bHEAD}, o.coll.writes = {b.bHEAD};
     o.coll.custom = [this](const PCtx& c, PComm& pc, bool async) {
       Bufs& b = *b_;
-      if (R_ <= 0) return -1;
+      if (R_ <= 0 || vpart_) return -1;  // (P812: the round's accept reads this rank's half — target() part)
       const long hw = long(kVocabHalf) * 4;
       const AgPiece pp{b.LOGH, b.LOG, hw, 2 * hw, 0, hw, int(hw)};
       return pc.gather_rows(&pp, 1, R_, c.s, async);

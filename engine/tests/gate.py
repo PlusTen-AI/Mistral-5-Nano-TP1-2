@@ -62,6 +62,8 @@ ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", default="", help="the head's address (world 2; world 1 has no bootstrap)")
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--pf", choices=["both", "off", "on", "as-is"], default="both")
+ap.add_argument("--pf-only", default="", help="--pf switches only these prefill-rule patches (comma-separated; the "
+                "others stay as they start — e.g. a new one against the defaults: its off arm is the floor)")
 ap.add_argument("--chunk", type=int, default=8192, help="A: prefill rows a step for prompts over 4096 tokens")
 ap.add_argument("--tag", default="", help="suffix of the summary files")
 ap.add_argument("--no-draft", action="store_true", help="no drafter at init: D without drafts, no C")
@@ -76,6 +78,11 @@ if WORLD != 2 and a.table == TABLE:
     a.table = ext.rank_table(a.model, a.rank, WORLD, "gate")
 R0 = a.rank == 0
 PF = pf_rule.names()
+if a.pf_only:
+    bad = [n for n in a.pf_only.split(",") if n not in PF]
+    if bad:
+        raise SystemExit(f"[gate] --pf-only: not prefill-rule patches: {bad}")
+    PF = a.pf_only.split(",")
 ONE = 4096
 BLOCKS = 40
 TAPS = ("mix.in", "mix.out", "ffn.in", "ffn.out", "res", "moe.c", "moe.lat", "moe.routed", "moe.shared", "gdp.o",

@@ -56,6 +56,17 @@ graph_cap = 128
 # the context: 4.03 MiB a row at 1M — kernels/dsa idx_ws_bytes)
 idx_ws_mib = 512
 
+[prefix]
+# Idle conversations' prefixes on each node's disk, restored instead of prefilled (common serve.toml explains it). On:
+# the 12-28 TP2 check (engine/tests/disk_check.py, A–B) — a 131,071-token point saved in 0.23 s (0.40 GB a rank) and
+# restored in 0.08 s against a 15.9 s prefill, its bytes below the point = the source's = a cold read's on both ranks,
+# the same greedy tokens after it; one rank's damaged part → both read from 0; four slots each saved and restored the same,
+# three decoding beside a restore 29.7 → 30.1 ms a round.
+# (its save / restore times with the earlier 16 × 8 MiB buffers and a 256 MiB RAM tier; the 12-28 arms on DSV4.1 / Flash
+# measured the 8 × 2 MiB buffers within 0.1 s of them.) Fixed cost: 16 MiB of pinned host memory, out of the KV pool;
+# an idle conversation stays in the pool (resident_gib), then the OS page cache, then disk.
+enabled = true
+
 [decode]
 # 2 … 16: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the GDP layers record 16:
 # kernels/gdp kGdpRecRows, 16.3 MiB a slot more than the drafter's 4 — Qwen3.8's GDN form); the common 64 does not

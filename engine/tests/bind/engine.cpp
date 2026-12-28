@@ -31,6 +31,7 @@
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
+#include "disk_bind.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
 #include "spec_bind.h"
@@ -57,6 +58,10 @@ std::map<int, std::vector<uint32_t>> g_rmask;
 int* g_rm_dev = nullptr;
 constexpr int kMaskW = (kVocab + 31) / 32;
 torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, g_e->stream()); }
+// *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; lp_bind.h, kernels/lp/tok_lp.h): each draw call's
+// records of the tokens it drew for the asking slots (the engine's kept raw rows of the last step)
+lpb::Glp g_glp;
+LpOut glp_rec(const std::vector<int>& rows, const std::vector<int>& t, int top) { return g_e->tok_lp_rows(rows, t, top); }
 
 bool off_word(const std::string& v) { return v.empty() || v == "off" || v == "False" || v == "false" || v == "0"; }
 template <class T, class F>
@@ -104,13 +109,21 @@ py::dict init(const py::dict& cfg) {
   return ifb::facts(k.world, kVocab, kMaxSeqRows, g_ndraft);
 }
 void engine_close() {
+  dkb::shutdown();  // ([prefix]: its threads and pinned buffers before the engine)
   if (g_e) cudaStreamSynchronize(g_e->stream());
-  g_sq.clear(), g_first.clear();
+  g_sq.clear(), g_first.clear(), g_glp = lpb::Glp{};
   g_spec.reset();
   g_s.free_all(), g_pen.free_all();
   g_rmask.clear();
   if (g_rm_dev) cudaFree(g_rm_dev), g_rm_dev = nullptr;
   g_e.reset();
+}
+
+void slot_reset(int s) {
+  g_sq.erase(s), g_first.erase(s), g_e->reset(s);
+  g_glp.drop(s);  // (logit_bias / tok_lp: reset clears them — the engine's side in reset)
+  g_rmask.erase(s);
+  if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (P808: no mask outlives the slot's sequence)
 }
 
 bool pf_kind(int kind) { return kind == kPrompt || kind == kLast || kind == kInject; }
@@ -199,7 +212,13 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, pf_kind(kind), false));
   const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
   if (!g_rmask.empty()) run_masks(lg, slot, s);  // P808 (no mask pending: nothing here)
-  return g_s.draw(lg, B, kVocab, pen, s);
+  std::vector<int> t = g_s.draw(lg, B, kVocab, pen, s);
+  if (g_glp.on()) {  // (*opt* tok_lp: sequence b's token from logit row b)
+    std::vector<std::vector<int>> lr(static_cast<size_t>(B)), tk(static_cast<size_t>(B));
+    for (int b = 0; b < B; b++) lr[size_t(b)] = {b}, tk[size_t(b)] = {t[size_t(b)]};
+    g_glp.after(glp_rec, slot, lr, tk);
+  }
+  return t;
 }
 void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
 void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
@@ -231,6 +250,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   if (lrow < 0 || lrow >= g_e->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, g_e->logit_rows_last());
   float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
   const int tok = g_spec->first(r, row);
+  g_glp.after(glp_rec, {slot}, {{lrow}}, {{tok}});  // (*opt* tok_lp: the first token's record)
   rmask_drop({slot});
   r.src_ok = true;
   g_e->pick_begin(slot);  // (P3301: a new reply — the chooser's windows start over; nothing with one drafter)
@@ -249,7 +269,9 @@ std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool dra
   if (!g_spec) draft_make();
   auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
   rmask_drop(slots);
-  return g_spec->round(g_tg, v, draft_next, false, 0.f);
+  auto out = g_spec->round(g_tg, v, draft_next, false, 0.f);
+  g_glp.round(glp_rec, *g_spec, v, out);  // (*opt* tok_lp: each emitted token's verify row)
+  return out;
 }
 // *opt* decode.copy_shared (P168 copy drafts in shared rounds; docs/iface.md — ERNIE / Qwen3.8's form): spec_round with
 // copies[i] (not empty) verified in place of sequence i's drafts — under the round's accept as a one-token draft (a
@@ -582,11 +604,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
-  m.def("reset", [](int s) {
-    g_sq.erase(s), g_first.erase(s), g_e->reset(s);
-    g_rmask.erase(s);
-    if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (P808: no mask outlives the slot's sequence)
-  }, nogil());
+  m.def("reset", &slot_reset, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));
@@ -624,7 +642,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     v[0]->cap = cap;
     rmask_drop({slot});
     g_e->copy_round(slot);  // (P3301: the copy round's tokens are no drafter's)
-    return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
+    auto out = g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
+    g_glp.round(glp_rec, *g_spec, v, {out});
+    return out;
   }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
   // P3301 (tests: conc_prof dfl=, the unit): −1 the chooser, 0 every round on the MTP, 1 every round on DFlash-2;
@@ -754,4 +774,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_total", []() { return g_e->kv_total(); });
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
+  // *opt* logit_bias(slot, ids, vals) M · tok_lp(slot, top) M (−1 off) · tok_lp_out(slot) P → (lp, rank, ids, lps)
+  PLUS_NS::lpb::def_tok(m, g_glp, []() -> TokLp& { return g_e->tok_lp(); });
+  // *opt* [prefix] disk_* (tests/bind/disk_bind.h): the caches' bytes on disk; a load's slot as ckpt_share leaves it
+  PLUS_NS::dkb::def(m, [] {
+    return PLUS_NS::dkb::caches_src(g_e->caches(), g_e->comm(), g_e->stream(), g_e->rank(), g_e->world(),
+                                    [](int d, long q, const std::vector<int>&) {
+                                      g_sq.erase(d), g_first.erase(d);
+                                      g_e->disk_placed(d, q);
+                                    }, &slot_reset);
+  });
 }
