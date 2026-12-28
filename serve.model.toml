@@ -59,9 +59,15 @@ idx_ws_mib = 512
 [decode]
 # 2 … 16: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the GDP layers record 16:
 # kernels/gdp kGdpRecRows, 16.3 MiB a slot more than the drafter's 4 — Qwen3.8's GDN form); the common 64 does not
-# start. P168 copy rounds verify copy_draft.MIN_COPY (4) … copy_rows − 1 copied tokens (a request decoding alone;
-# decode.copy_shared stays off: the binding has no spec_round_copy)
+# start. P168 copy rounds verify copy_draft.MIN_COPY (4) … copy_rows − 1 copied tokens
 copy_rows = 16
+# Copy drafts in rounds of several requests too (common decode.copy_shared, default off; the binding's
+# spec_round_copy): each request whose reply repeats its history verifies its copied tokens in the shared round in
+# place of its drafts (at most the logit rows / the round's requests − 1, and ≤ copy_rows − 1), the others their
+# drafts — under the round's acceptance, so greedy replies keep plain decoding's tokens and sampled ones its
+# distribution. The verify lengths take a copy whole (engine/src/model/mtp_len.h — a round past a decode-kind step's
+# 128 rows cut longest first) and count its rows in the round. On here.
+copy_shared = true
 # OpenAI predicted outputs (common decode.prediction, default off): a request's `prediction` text is a second copy
 # source beside the slot's history for P168's copy rounds — the target verifies, so the reply's tokens are the same
 # with or without the field; not part of the cache key. On, as in DeepSeek-V4.1 (the setting for the P168

@@ -673,16 +673,33 @@ SpecTarget Engine::target() {
 #if M5N_MTP
   if (mtp_)  // the round's verify lengths: the drafter's rule (model/mtp_len.h; P3301: a DFlash2 round's, dfl_len)
     t.lengths = [this](const std::vector<SpecSeq*>& q) {
-      if (!dfl_) return mtp_->lengths(q);
-      std::vector<SpecSeq*> qm, qd;  // (one drafter a round — a reply's first drafts may have come from the other)
-      for (SpecSeq* x : q) (dby_[size_t(x->slot)] == 1 ? qd : qm).push_back(x);
-      if (qd.empty()) return mtp_->lengths(q);
-      if (qm.empty()) return dfl_len(q);
-      const std::vector<int> lm = mtp_->lengths(qm), ld = dfl_len(qd);
-      std::vector<int> out(q.size());
-      size_t im = 0, id = 0;
-      for (size_t b = 0; b < q.size(); b++) out[b] = dby_[size_t(q[b]->slot)] == 1 ? ld[id++] : lm[im++];
-      return out;
+      auto by = [this](const std::vector<SpecSeq*>& q) {
+        if (!dfl_) return mtp_->lengths(q);
+        std::vector<SpecSeq*> qm, qd;  // (one drafter a round — a reply's first drafts may have come from the other)
+        for (SpecSeq* x : q) (dby_[size_t(x->slot)] == 1 ? qd : qm).push_back(x);
+        if (qd.empty()) return mtp_->lengths(q);
+        if (qm.empty()) return dfl_len(q);
+        const std::vector<int> lm = mtp_->lengths(qm), ld = dfl_len(qd);
+        std::vector<int> out(q.size());
+        size_t im = 0, id = 0;
+        for (size_t b = 0; b < q.size(); b++) out[b] = dby_[size_t(q[b]->slot)] == 1 ? ld[id++] : lm[im++];
+        return out;
+      };
+      std::vector<int> n = by(q);
+      // a decode-kind step holds at most min(logit rows, 128) rows: a round past it (decode.copy_shared — a shared
+      // round's copies, whole in the MTP's rule, beside DFlash2 rounds cut to it alone) cut longest first, as dfl_len
+      // cuts (a round within it — every round without copies — is left as it is)
+      const int cap = std::min(c_.logit_rows, kDecMaxRows);
+      int R = 0;
+      for (size_t b = 0; b < n.size(); b++) R += 1 + n[b];
+      while (R > cap) {
+        size_t m = 0;
+        for (size_t b = 1; b < n.size(); b++)
+          if (n[b] > n[m]) m = b;
+        if (n[m] <= 0) break;
+        n[m]--, R--;
+      }
+      return n;
     };
 #endif
   t.draft = [this](const std::vector<SpecSeq*>& q) {

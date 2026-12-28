@@ -30,6 +30,10 @@ struct MtpLenSeq {
   int drafts = 0;
   int cap = 0;                // > 0: at most cap tokens this round
   bool prob = false;          // drawn drafts (temp > 0)
+  // a copy in a shared round (P168, decode.copy_shared — the binding's spec_round_copy): its drafts are copied tokens
+  // without q probabilities, verified whole (≤ cap − 1: one-hot drafts at any temperature); with a table its rows count
+  // in the round (each copied token as one expected token) and the others' rows are picked beside them
+  bool copy = false;
 };
 
 // the engine's cost model (MODEL: measured — step_prof of the verify + chain at B sequences and R rows; nothing set:
@@ -44,14 +48,15 @@ struct MtpCost {
 inline std::vector<int> mtp_lengths(const std::vector<MtpLenSeq>& q, const MtpCost& c) {
   const int B = int(q.size()), W = c.rmax + 1;
   std::vector<int> n(B);
-  for (int b = 0; b < B; b++) {
-    n[b] = std::max(0, std::min(q[b].drafts, kMtpLenMax));
-    if (q[b].cap > 0 && !q[b].prob) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
-  }
-  if (!c.on() || !B || size_t(B) * W > c.ms.size() || B > c.rmax) return n;
-  const float* ms = c.ms.data() + size_t(B - 1) * W;
   int R = B;
-  float E = float(B);           // every sequence emits a token (its first verify row's)
+  float E = float(B);  // every sequence emits a token (its first verify row's); a copy's rows whole
+  for (int b = 0; b < B; b++) {
+    n[b] = std::max(0, q[b].copy ? q[b].drafts : std::min(q[b].drafts, kMtpLenMax));
+    if (q[b].cap > 0 && (q[b].copy || !q[b].prob)) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
+    if (q[b].copy) R += n[b], E += float(n[b]);
+  }
+  if (!c.on() || !B || size_t(B) * W > c.ms.size() || R > c.rmax) return n;
+  const float* ms = c.ms.data() + size_t(B - 1) * W;
   std::vector<float> p(B, 1.f);  // Π_{i ≤ k_b} qp_i of the drafts picked so far
   std::vector<int> k(B, 0), pick;
   float best = E / ms[R];
@@ -60,7 +65,7 @@ inline std::vector<int> mtp_lengths(const std::vector<MtpLenSeq>& q, const MtpCo
     int s = -1;
     float g = -1.f;
     for (int b = 0; b < B; b++)
-      if (k[b] < n[b]) {
+      if (!q[b].copy && k[b] < n[b]) {
         const float v = p[b] * c.rate[k[b] + 1];
         if (v > g) g = v, s = b;
       }
@@ -71,6 +76,8 @@ inline std::vector<int> mtp_lengths(const std::vector<MtpLenSeq>& q, const MtpCo
     best = E / ms[R], bm = pick.size();
   }
   std::vector<int> out(B, 0);
+  for (int b = 0; b < B; b++)
+    if (q[b].copy) out[b] = n[b];
   for (size_t i = 0; i < bm; i++) out[pick[i]]++;
   return out;
 }

@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.10 — 2026-12-28
+- decode: copy drafts in rounds of several requests too (`decode.copy_shared`, on; the engine call `spec_round_copy`): each request whose reply repeats its history verifies its copied tokens (at most 15) in the shared round in place of its drafts, accepted by the same rule (greedy replies keep plain decoding's tokens, sampled ones its distribution); the MTP's verify lengths take a copy whole and count its rows in the round (`model/mtp_len.h`), a copy's round is no drafter's in the chooser's books, and a round past a decode-kind step's 128 rows is cut longest first. Before, copies ran only while one request decoded
+- common: copy drafts in shared rounds (the engine call `spec_round_copy`); 12-bit prefill linear split forms (P779 / P780, Hy4.1 only) and a FITQ A8 prompt GEMM with the clamped squared ReLU in its store (`fitq_linear_relu2c`, Mistral 5 Flash only) — off by default, outputs unchanged
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.9 — 2026-12-28
 - common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task; FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

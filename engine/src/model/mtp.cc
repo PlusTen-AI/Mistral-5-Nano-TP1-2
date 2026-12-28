@@ -828,6 +828,8 @@ std::vector<int> Mtp::lengths(const std::vector<SpecSeq*>& seqs) const {
   for (size_t b = 0; b < seqs.size(); b++) {
     const SpecSeq& x = *seqs[b];
     q[b] = MtpLenSeq{x.qp.data(), int(std::min(x.drafts.size(), x.qp.size())), x.cap, x.temp > 0.f};
+    if (x.qp.empty() && !x.drafts.empty())  // (spec_round_copy: copied tokens — the chain's drafts carry qp)
+      q[b].copy = true, q[b].drafts = int(x.drafts.size());
   }
   return mtp_lengths(q, p_->cost);
 }
