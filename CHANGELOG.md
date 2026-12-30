@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.14 — 2026-12-30
+- decode: routed experts beside the mixer (P4816/P4817), draft-head factor (P3306/P3307: drafting TP2 3.01 → 2.36 ms a round), certified INT8 screen of the verify head (P840: TP1, TP2 at ≥ 9 rows; draws bitwise); bitwise.
+- prompts: fused prefill experts (P2913): an 8K chunk 928.8 → 915.2 ms; vision tower split across both ranks (P4818): a 1540² image 1,095 → 821 ms, bitwise.
+- first token: resend restore and small-prompt packing: x1 / x2 / x4 93 / 397 / 222 → 61 / 151 / 148 ms.
+- first start: the draft factor downloads from Plus-Ten/draft-head-factors (13 s), else builds with progress lines (about 5 min, TP2).
+- TP2: the ranks agree on each round's verify rows and drafts (common P816 spec_agree, on): a round where the two ranks' draft lengths differed could stop both ranks; replies unchanged when they agree.
+- common: the server clears a request's per-slot settings (logit_bias, log-probs, masks) before the client sees its end.
+
 ## 1.2.13 — 2026-12-30
 - common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

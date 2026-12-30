@@ -29,4 +29,25 @@ void mtp_out_norm(const bf16* routed, long ldr, const bf16* shared, long lds, co
 // such epilogue). Elementwise: any n, the same bits a value.
 void mtp_relu2(bf16* x, long n, float c, cudaStream_t s);
 
+// ---- P3306 mtp_lrhead / P3307 dfl_lrhead: the draft head's shortlist (model/mtp.cc lr_head) -------------------------
+// lr_topsel: per row b < B of sc [B][n] fp32 (a rank-R factor's scores of this rank's vocabulary part) cut in S equal
+// slices, each slice's K / S largest scores — idx[b][s·K/S + j] (ids of the part, ascending within a slice: first the
+// scores above the slice's (K/S)-th largest, then those equal to it by ascending id — deterministic, batch-invariant,
+// one CTA a (slice, row)); S 1: the row's K largest. fill: after every read, the row set to −inf (sc itself may be the
+// row: in place). n % (4·S) == 0, K % S == 0, K / S ≤ n / S, n ≤ 2^21.
+void lr_topsel(float* sc, int B, int n, int K, int S, int* idx, bool fill, cudaStream_t s);
+// lr_rerank: for j < K of row b, r = idx[b][j]: v = the NVFP4 Lin's own logit of row r for g[b] (bf16 [B][ldg] × the
+// row's e2m1 · e4m3, fp32 sums in a fixed order — a warp a candidate, its lanes' k blocks ascending, the xor tree —, ×
+// the global scale): lh[b][r] = v when lh is set (ld ldh), pk[b][j] = {r + off, bits of v} when pk is set (ld K) — the
+// draft head's value for those tokens (its kernel's sums in another order). w / sc / gs: the Lin's kernel layout
+// (kernels/linear NVFP4: per 16-row tile and k32 block 256 B of codes, 32 B of scales; gs = g · 2^8); k % 256 == 0.
+void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g, long ldg, const int* idx, int K, int B,
+               float* lh, long ldh, int2* pk, int off, cudaStream_t s);
+// lr_unpack: rows b < B of lf [B][V] (ld V) = −inf but for the n records of pk [B][n] ({id, bits}: id < V): lf[b][id]
+// = the value — the shortlists of every rank gathered (n = world · K) back into full logit rows.
+void lr_unpack(const int2* pk, int n, int B, float* lf, int V, cudaStream_t s);
+// (test-only, M5N_PROF_GDUMP) rows g [B][n] bf16 into ring [cap][n]: the call's rows numbered on from *seen (atomic),
+// row i kept at slot i / every when i % every == 0 and the slot < cap
+void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* seen, int every, int cap, cudaStream_t s);
+
 }  // namespace PLUS_NS

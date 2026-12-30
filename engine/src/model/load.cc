@@ -4,16 +4,23 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/log.h"
+#include "core/names.h"
+#include "kernels/w2k/w2k.h"
 #include "model/patches.h"
+#include "model/rows.h"
 
 namespace PLUS_NS {
 
 namespace {
 
 constexpr int kH = 3072, kExperts = 512;
+// P840 cert_head: the exact tiles a call may compute (1,536 of TP2's 8,192 a rank / TP1's 16,384 — more: the full head)
+// and the logit rows a certified call holds at most (the decode kernel's 64)
+constexpr int kCertCap = 1536, kCertRows = 64;
 // P4680 lin12_load: the calls whose P098 prefill (over the 12-bit copy) measured no slower than their bf16 prefill path
 // (engine/tests/test_lin12.py on GB10, rank 0's real weights; results/…/u5.md) — none of the prefill ones: µs bf16 →
 // P098 at lanes of 256 / 2048 rows: GDP input 313 → 287 / 1406 → 1583, wo and latent up 22 → 30 / 139 → 166, router
@@ -117,6 +124,19 @@ struct Loader {
     bytes += size_t(L.npad) * L.k + size_t(L.npad) * L.k / 32;
     return L;
   }
+  // P4808 / P4809 / P4815 (any on at load, or M5N_W2K_COPY=1 — tests: a load whose runs turn them on later): a shared /
+  // dense w2 also as kernels/w2k's per-neuron copy (the decode calls' bytes; which calls take it: the patches at the
+  // call, layer.cc)
+  GemmLin w2(const std::string& prefix) {
+    static const bool copy = patch::on(patch::w2_skip) || patch::on(patch::w2_skip_sh) ||
+                             patch::on(patch::w2_skip_sh16) || [] {
+                               const char* e = std::getenv(PLUS_ENV("W2K_COPY"));
+                               return e && *e == '1';
+                             }();
+    GemmLin L = mx8({prefix});
+    if (copy && w2k_make(L)) bytes += w2k_bytes(L);
+    return L;
+  }
   // a wide-residual connection (load.h Conn): rd = a reader's prefix ("…reader."), wr = its writer's ("…writer.", or
   // "" for a reader alone)
   Conn conn(const std::string& rd, const std::string& wr) {
@@ -152,6 +172,10 @@ struct Loader {
     if (d.qkv.n != 4608 || d.wo.n != kH || d.wo.k != 4096 || d.iq.n != 512 || d.ikw.n != 132)
       qlog::fail("load", "%s: DSA shapes qkv %d, wo %d×%d, wq_b %d, [wk ‖ weights_proj] %d", a.c_str(), d.qkv.n, d.wo.n,
                  d.wo.k, d.iq.n, d.ikw.n);
+    if (W.world() == 2) {  // P4940 (load.h DsaW): views, whatever the patch state
+      d.qh[0] = gemm_rows(d.qkv, 0, 2048), d.qh[1] = gemm_rows(d.qkv, 2048, 2048), d.kvh = gemm_rows(d.qkv, 4096, 512);
+      d.oh[0] = gemm_rows(d.wo, 0, kH / 2), d.oh[1] = gemm_rows(d.wo, kH / 2, kH / 2);
+    }
     d.iqn_w = bf(i + "q_input_norm.weight", kH), d.iqn_b = bf(i + "q_input_norm.bias", kH);
     d.ikn_w = bf(i + "k_norm.weight", 128), d.ikn_b = bf(i + "k_norm.bias", 128);
     return d;
@@ -183,10 +207,15 @@ struct Loader {
     m.lnorm = bf(p + "routed_expert_norm.weight", 768);
     m.sc_norm = bf(p + "shortcut_moe_pre_norm.weight", kH);
     m.sh1 = mx8({p + "shared_experts.w1"});
-    m.sh2 = mx8({p + "shared_experts.w2"});
+    m.sh2 = w2(p + "shared_experts.w2");
     if (m.router.n != kExperts || m.down.n != 768 || m.up.n != kH || m.sh1.n != shared || m.sh2.k != shared)
       qlog::fail("load", "%s: MoE shapes router %d, down %d, up %d, shared %d / %d", p.c_str(), m.router.n, m.down.n,
                  m.up.n, m.sh1.n, m.sh2.k);
+    if (W.world() == 2) {  // P4804 (load.h MoeW): views, whatever the patch state
+      m.rh[0] = lin_rows(m.router, 0, kExperts / 2), m.rh[1] = lin_rows(m.router, kExperts / 2, kExperts / 2);
+      m.dh[0] = lin_rows(m.down, 0, 384), m.dh[1] = lin_rows(m.down, 384, 384);
+      m.uh[0] = lin_rows(m.up, 0, kH / 2), m.uh[1] = lin_rows(m.up, kH / 2, kH / 2);  // (P4816)
+    }
     if (experts) {
       m.ex = moe_upload(W, p);
       bytes += moe_expert_bytes(kMoeHidden / W.world());
@@ -202,6 +231,7 @@ void free_dsa(DsaW& d) {
 }
 void free_moe(MoeW& m) {
   lin_free(m.router), lin_free(m.down), lin_free(m.up);
+  w2k_free(m.sh2);
   gemm_free(m.sh1), gemm_free(m.sh2);
   for (void* p : {(void*)m.bias, (void*)m.lnorm, (void*)m.sc_norm})
     if (p) cudaFree(p);
@@ -252,7 +282,7 @@ ModelW load_model(const Weights& W, const LoadOpts& o) {
       B.ffn_norm = ld.bf(f + "ffn_norm.weight", kH);
       if (B.ffn == 'd') {
         B.f.w1 = ld.mx8({f + "ffn.ffn.w1"});
-        B.f.w2 = ld.mx8({f + "ffn.ffn.w2"});
+        B.f.w2 = ld.w2(f + "ffn.ffn.w2");
         if (B.f.w1.n != ld.dense || B.f.w2.k != ld.dense)
           qlog::fail("load", "%s: dense %d / %d", f.c_str(), B.f.w1.n, B.f.w2.k);
       } else {
@@ -269,6 +299,14 @@ ModelW load_model(const Weights& W, const LoadOpts& o) {
   }
   M.head = ld.lin({"output.weight"}, true, PF12_HEAD);
   if (M.head.n != ld.vocab || M.head.k != kH) qlog::fail("load", "output: %d×%d on this rank", M.head.n, M.head.k);
+  // P840: the INT8 screen + bound from the same rows (kernels/cert) — both worlds (TP2: its verify steps of ≥ 2 rows,
+  // model.cc)
+  if (patch::on(patch::cert_head)) {
+    ld.want_dt("output.weight", "BF16");
+    auto b = W.slice("output.weight");
+    cert_build(M.cert, reinterpret_cast<const uint16_t*>(b.data()), ld.vocab, kH, kCertCap, kCertRows);
+    ld.bytes += M.cert.bytes;
+  }
   M.norm = ld.bf("norm.weight", kH);
   M.readout = ld.conn("wide_residual_readout.", "");
   M.bytes = ld.bytes;
@@ -288,12 +326,14 @@ void free_model(ModelW& M) {
     lin_free(B.g.in), lin_free(B.g.wo);
     if (B.g.core.conv_w) cudaFree(const_cast<bf16*>(B.g.core.conv_w));  // (gdp_upload's one block)
     free_dsa(B.d);
+    w2k_free(B.f.w2);
     gemm_free(B.f.w1), gemm_free(B.f.w2);
     free_moe(B.m);
   }
   M.blocks.clear();
   if (M.embed) cudaFree(M.embed), M.embed = nullptr;
   lin_free(M.head);
+  cert_free(M.cert);
   if (M.norm) cudaFree(M.norm), M.norm = nullptr;
   if (M.readout.d) cudaFree(M.readout.d), M.readout.d = nullptr;
 }

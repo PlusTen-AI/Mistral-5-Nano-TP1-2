@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
@@ -48,6 +49,10 @@ namespace {
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace and picks among paths that give the same list — dsa.md)
+// P840 at TP2: verify steps of at least this many rows (m5n-spd b5 staged at the same rows: 1 row 16.7 → 18.5 ms, 4 rows
+// 19.9 → 19.2, 4 × 4 30.5 → 30.2; b6 served-form rounds with ≥ 2 rows, rows-adjusted verify vs off: c1 prose +0.1, code +0.4,
+// c4 prose −0.4, code −0.2 ms — so the c4-sized steps only; smaller steps keep the full head)
+constexpr int kCertMinRowsTp2 = 9;
 int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
 template <class T>
 T* dmalloc(size_t n) {
@@ -82,6 +87,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
+  cert_stat_ = std::getenv(PLUS_ENV("CERT_STAT")) != nullptr;  // (P840 tests)
+  if (const char* e = std::getenv(PLUS_ENV("CERT_TEST_WIN"))) cert_test_win_ = float(std::atof(e));
   // P3301: the second drafter beside the MTP (model/dfl_pick.cc; off by default: nothing made) — its verify rounds take
   // up to 16 rows a sequence (the GDP records), within a decode-kind step's rows
   if (c_.mtp && patch::on(patch::dflash2)) dfl_load();
@@ -90,6 +97,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // ---- workspaces (load time, whatever the patch state)
   const int MR = c_.max_rows;
   gws_ = gemm_ws_alloc(MR, ffn_dense_, ffn_dense_);  // (the widest activation k: the dense w2's hidden)
+  gws_idx_ = gemm_ws_alloc(std::min(MR, kDecMaxRows), kHidden, kHidden);  // (P4806: dsa.iq's activation, decode rows)
+  gws_sh_ = gemm_ws_alloc(std::min(MR, kDecMaxRows), kHidden, kHidden);   // (P4807: sh.w1's, decode rows)
   msc_ = moe_scratch(MR, kMoeHidden / W);
   dsa_ws_ = dmalloc<uint8_t>(dsa_ws_bytes());
 
@@ -112,6 +121,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (c_.mtp) {  // the drafter: its caches with the target's (model/mtp.h, the mtp stream; GLM-5.3-Flash's frame)
     MtpCfg mc;
     mc.rank = c_.rank, mc.tp = W, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.slack = kSlack, mc.ndraft = c_.ndraft;
+    // P3306 / P3307: the draft head's factor — the test hook M5N_DRAFT_LR (a folder, read at load; "off": none — the
+    // server makes or attaches none either: server/lrbuild.py); the server's own attached at run time (draft_lr)
+    {
+      const char* e = std::getenv(PLUS_ENV("DRAFT_LR"));
+      if (e && *e && std::string(e) != "off") mc.lr_dir = e;
+      mc.lr_rows = dfl_ ? kDflBlock * c_.slots : 0;
+    }
     MtpShared sh;
     sh.embed = W_.embed, sh.vocab_off = c_.rank * vocab_r_, sh.vocab_rows = vocab_r_, sh.vocab = kVocab;
     sh.head = &W_.head, sh.comm = pc_.get(), sh.s = s_;
@@ -195,11 +211,26 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     d_fn_ = dmalloc<int>(S);
   }
   alloc_buffers();
-  if (Vision::present(*w_)) {  // (rank 0: the table's own:0) its call buffers in the step's DSA activations, free
-                               // between steps
+  if (dfl_ && patch::on(patch::spec_tree)) tree_alloc();  // (P813 on at load: its arrays before the pool; else at its first step)
+  // vision (model/vision.h): the tower's form of this load — P4818 vis_csplit on with the table's d0 rows: each rank a
+  // column half of every layer (2 / 2), else the whole tower on rank 0 (1 / 0); both ranks must agree before the
+  // tower's first gather (a 4-byte all-gather)
+  const int vsplit = Vision::split_of(*w_);
+  if (W == 2) {
+    const auto v = all_ranks(*comm_, float(vsplit), s_);
+    if (!((v[0] == 2 && v[1] == 2) || (v[0] == 1 && v[1] == 0) || (v[0] == 0 && v[1] == 0)))
+      qlog::fail("vision", "the ranks' tower parts disagree (rank 0 %g, rank 1 %g: P4818 vis_csplit and the table must "
+                           "be the same on both)", v[0], v[1]);
+  }
+  if (vsplit) {  // its call buffers in the step's DSA activations, free between steps
     Bufs& b = *b_;
     Vision::Init vi;
     vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
+    // the column split's gathers: the transport's row all-gather (copies: exact)
+    vi.rank = c_.rank;
+    vi.gather = [this](const AgPiece* p, int np, int M) { comm_->all_gather_rows(p, np, M, s_); };
+    vi.gather_async = [this](const AgPiece* p, int np, int M) { return comm_->all_gather_rows_async(p, np, M, s_); };
+    vi.join = [this](int t) { comm_->join(t, s_); };
     if (W == 2)
       vi.donors = {{b.PART2, size_t(MR) * 2 * 4096 * 4}, {b.CAND2, size_t(MR) * 2 * kDsaLd * sizeof(DsaCand)},
                    {b.PART, size_t(MR) * 4096 * 4}, {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)},
@@ -210,6 +241,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
                    {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)}, {b.QKV, size_t(MR) * (4096 + 512) * 2},
                    {b.O, size_t(MR) * 4096 * 2}, {b.IDX, size_t(MR) * kDsaLd * 4}};
     vis_ = std::make_unique<Vision>(vi);
+    if (vis_->has_out() != (c_.rank == 0))
+      qlog::fail("vision", "rank %d: the tower's merger and adapter belong on rank 0 (the table: own:0)", c_.rank);
   }
 #if M5N_MTP
   if (mtp_) mtp_->upload(*w_);
@@ -220,11 +253,12 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cache_->streams({s_});
   hist_.assign(c_.slots, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
+  const char* vpart = !vis_ ? "rank 0" : vis_->split() == 1 ? "here" : vis_->has_out() ? "column half + adapter (P4818)"
+                                                                                       : "column half (P4818)";
   qlog::ok("model", "rank %d ready · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit rows · "
            "KV pool %zu chunks · vision %s · MTP %s%s · MemAvailable %.2f → %.2f GiB", c_.rank,
-           W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(),
-           vis_ ? "here" : "rank 0", has_drafter() ? "on" : "off", dfl_ ? " + DFlash-2 (P3301)" : "", mem0,
-           mem_available_gib(false));
+           W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(), vpart,
+           has_drafter() ? "on" : "off", dfl_ ? " + DFlash-2 (P3301)" : "", mem0, mem_available_gib(false));
 }
 
 Engine::~Engine() {
@@ -244,11 +278,15 @@ Engine::~Engine() {
   si_.destroy();
   free_model(W_);
   gemm_ws_free(gws_);
+  gemm_ws_free(gws_idx_);
+  gemm_ws_free(gws_sh_);
   if (msc_) moe_scratch_free(msc_);
   if (ecnt_) cudaFree(ecnt_);
   for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
-                  (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
+                  (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_,
+                  trec_, (void*)d_trec_tbl_, (void*)tskv_, (void*)tskeys_, (void*)d_tzero_})  // (P813's: model/tree.cc)
     if (p) cudaFree(p);
+  if (tree_made_) ti_.destroy(), tc_.destroy();
   if (b_) {
     Bufs& b = *b_;
     for (void* p : {(void*)b.S, (void*)b.E, (void*)b.A, (void*)b.AQ, (void*)b.AQS, (void*)b.C, (void*)b.FQ,
@@ -257,13 +295,21 @@ Engine::~Engine() {
                     (void*)b.PART, (void*)b.LSE, (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F,
                     (void*)b.SF, (void*)b.RL, (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP,
                     (void*)b.RN, (void*)b.RT, (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.FY, (void*)b.GO,
-                    (void*)b.TAP})
+                    (void*)b.TAP, (void*)b.RLT, (void*)b.ZT})
       if (p) cudaFree(p);
   }
   for (auto& [n, t] : taps_) cudaFree(t.d);
   pc_.reset();
   comm_.reset();
   if (s_) cudaStreamDestroy(s_);
+}
+
+// P4816 moe_lat_mix's patch-state part (model.h lat_): P4670's join (the base's experts' own all-reduce would sum the
+// moved partial's place), not with P4805's side routing (the experts fork after the route on main), TP2 P4940's halves
+// (dsa.ux: a DSA block's carrier)
+bool Engine::lat_on() const {
+  return patch::on(patch::moe_lat_mix) && patch::on(patch::moe_join) && !patch::on(patch::moe_route_side) &&
+         (c_.world == 1 || patch::on(patch::dsa_wsplit));
 }
 
 void Engine::alloc_buffers() {
@@ -275,7 +321,9 @@ void Engine::alloc_buffers() {
     buf_bytes_ += std::max<size_t>(n, 1) * sizeof(*p);
   };
   mk(b.S, MR * kStreams * H), mk(b.E, MR * H), mk(b.A, MR * H), mk(b.AQ, MR * H), mk(b.AQS, MR * A);
-  mk(b.C, MR * H), mk(b.FQ, MR * H), mk(b.FQS, MR * A), mk(b.U, MR * H);
+  // (U: TP2 room for P4804's rx rows after a decode step's rows — [M][3072] ‖ [M][kRxW], M ≤ kDecMaxRows)
+  const size_t un = c_.world == 2 ? std::max(MR * H, std::min<size_t>(MR, kDecMaxRows) * (H + kRxW)) : MR * H;
+  mk(b.C, MR * H), mk(b.FQ, MR * H), mk(b.FQS, MR * A), mk(b.U, un);
   mk(b.Y, MR * g_n_), mk(b.CORE, MR * g_core_);  // (TP2: kGdpN, kGdpCore)
   mk(b.QKV, MR * (4096 + 512)), mk(b.QN, MR * H), mk(b.IQ, MR * 512), mk(b.KW, MR * 132), mk(b.Q8, MR * 512);
   if (c_.world == 2) {
@@ -284,9 +332,16 @@ void Engine::alloc_buffers() {
   } else {  // world 1: the list is the selection, the attention writes O (no partials, lse, nor the other rank's list)
     mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR), mk(b.O, MR * 4096);
   }
-  mk(b.H1, MR * ffn_dense_), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts);  // (TP2: 6144)
-  mk(b.RID, MR * kMoeTopK), mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
-  mk(b.Z, MR * kMoeLatent), mk(b.RP, MR * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
+  // (P4816, TP2: SF holds a decode step's FFN all-reduce region [M][3072] ‖ the up's halves [2][M][1536], RP the latent
+  // partials' slots [M][2][768] of a DSA block — M ≤ kDecMaxRows)
+  const size_t D2 = c_.world == 2 ? std::min<size_t>(MR, kDecMaxRows) : 0;
+  mk(b.H1, MR * ffn_dense_), mk(b.F, MR * H), mk(b.SF, std::max(MR * kSfJoin, D2 * 2 * H));  // (H1 TP2: 6144)
+  mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK), mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
+  mk(b.Z, MR * kMoeLatent), mk(b.RP, std::max(MR, 2 * D2) * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
+  if (c_.world == 2) {  // P4804: this rank's router logits / latent columns (a decode step's rows)
+    const size_t D = std::min<size_t>(MR, kDecMaxRows);
+    mk(b.RLT, D * (kMoeExperts / 2)), mk(b.ZT, D * (kMoeLatent / 2));
+  }
   mk(b.HN, MR * H), mk(b.HR, LR * H);
   if (c_.world == 2) mk(b.LOGH, LR * kVocabHalf);  // (world 1: the head writes LOG itself)
   mk(b.LOG, LR * kVocab);
@@ -298,7 +353,8 @@ void Engine::alloc_buffers() {
   // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
   const size_t S = c_.slots, D = kDecMaxRows;
   si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, S * sizeof(DsaSeq), S * 4, LR * 4, kGdpLayers * S * sizeof(void*),
-            kGdpLayers * S * sizeof(void*), kMaxLanes * sizeof(DsaSeq), (kMaxLanes + 2) * 2 * 4, MR * 4, MR * 4, MR * 4});
+            kGdpLayers * S * sizeof(void*), kMaxLanes * sizeof(DsaSeq), (kMaxLanes + 2) * 2 * 4, LR * 4, MR * 4, MR * 4,
+            MR * 4});  // (11: P840's windows — a decode-size array)
   d_ss_ = reinterpret_cast<int*>(si_.at(3));
   d_dseq_ = reinterpret_cast<DsaSeq*>(si_.at(4));
   d_npend_ = reinterpret_cast<int*>(si_.at(5));
@@ -307,6 +363,8 @@ void Engine::alloc_buffers() {
   d_grec_ = reinterpret_cast<GdpRec**>(si_.at(8));
   d_ldseq_ = reinterpret_cast<DsaSeq*>(si_.at(9));
   d_lss_ = reinterpret_cast<int*>(si_.at(10));
+  d_cw_ = reinterpret_cast<float*>(si_.at(11));
+  if (W_.cert.q8.q8) mk(d_crm_, LR * size_t(c_.world) * 4);  // (P840: every rank's screen maxima)
   qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
              buf_bytes_ / double(1 << 30), MR, LR);
 }
@@ -324,31 +382,60 @@ bool Engine::has_drafter() const {
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------
-const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos_in, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
-                          bool verify) {
+                          bool verify, const SpecTree* tree) {
   const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
   ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1, ci_row_ = 0;
   const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
-  if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M)
-    qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos.size());
+  if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos_in.size()) != M)
+    qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos_in.size());
   if (M > c_.max_rows || (!prefill && M > kDecMaxRows) || (verify && prefill))
     qlog::fail("step", "%d rows (%s%s)", M, prefill ? "prefill" : "decode", verify ? ", verify" : "");
+  // P813 (model/tree.cc): a tree verify's rows come at their depth positions; the target is position-free (NoPE: a
+  // row's position only says which tokens it sees), so the step runs them at index positions (each row's KV row and
+  // index key there; tree_index: the first chain at p0 + j, a side row on the rank that owns its depth position, past
+  // its parent) and each row sees the committed tokens and its own path's (kernels/dsa DsaTree) — pos below is those
+  std::vector<int> ipos;
+  if (tree) {
+    if (!verify || int(tree->par.size()) != M || int(tree->depth.size()) != M || int(tree->anc.size()) != M)
+      qlog::fail("step", "tree verify: %d rows, verify %d, %zu parents, %zu depths, %zu ancestors", M, verify,
+                 tree->par.size(), tree->depth.size(), tree->anc.size());
+    ipos.resize(M);
+    for (int b = 0; b < B; b++) {
+      const int p0 = pos_in[ss[b]];
+      for (int j = 0; j < ss[b + 1] - ss[b]; j++) {
+        const int r = ss[b] + j, pr = tree->par[r];
+        const bool ok = pos_in[r] == p0 + tree->depth[r] &&
+                        (j ? pr >= ss[b] && pr < r && tree->depth[r] == tree->depth[pr] + 1 &&
+                                 tree->anc[r] == (tree->anc[pr] | (1ull << j))
+                           : pr < 0 && tree->depth[r] == 0 && tree->anc[r] == 1ull);
+        if (!ok) qlog::fail("step", "sequence %d: tree row %d (parent %d, depth %d, position %d)", b, j, pr,
+                            tree->depth[r], pos_in[r]);
+      }
+    }
+    tree_index(pos_in, ss, *tree, ipos);
+  }
+  const std::vector<int>& pos = tree ? ipos : pos_in;
   std::vector<char> seen(S, 0);
   std::vector<long> end(B);
   int mp = 0;
   for (int b = 0; b < B; b++) {
     const int sl = slot[b], n = ss[b + 1] - ss[b];
-    if (sl < 0 || sl >= S || seen[sl] || n < 1 || (verify && n > kMaxSeqRows))
+    if (sl < 0 || sl >= S || seen[sl] || n < 1 || (verify && n > (tree ? kTreeSeqRows : kMaxSeqRows)))
       qlog::fail("step", "sequence %d: slot %d, %d rows", b, sl, n);
     seen[sl] = 1;
     const int p0 = pos[ss[b]];
     if (p0 != hist_[sl]) qlog::fail("step", "slot %d: first position %d, history %ld", sl, p0, hist_[sl]);
-    for (int j = 1; j < n; j++)
-      if (pos[ss[b] + j] != p0 + j) qlog::fail("step", "slot %d: positions not consecutive", sl);
-    if (p0 + n > c_.ctx) qlog::fail("step", "slot %d: position %d past the context %ld", sl, p0 + n - 1, c_.ctx);
-    end[b] = p0 + n;
-    mp = std::max(mp, p0 + n - 1);
+    int e = p0 + n;  // (P813: a tree's index positions are unique and past p0, not consecutive — tree_index)
+    if (tree)
+      for (int j = 1; j < n; j++) e = std::max(e, pos[ss[b] + j] + 1);
+    else
+      for (int j = 1; j < n; j++)
+        if (pos[ss[b] + j] != p0 + j) qlog::fail("step", "slot %d: positions not consecutive", sl);
+    if (e > c_.ctx) qlog::fail("step", "slot %d: position %d past the context %ld", sl, e - 1, c_.ctx);
+    end[b] = e;
+    mp = std::max(mp, e - 1);
   }
   for (int r : vrows_)  // vision: given embeddings in prompt steps, rows of this step
     if (verify || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, verify %d)", r, M, verify);
@@ -386,8 +473,31 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   if (int(lr_.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr_.size(), c_.logit_rows);
   R_ = int(lr_.size());
-  if (dfl_) dfl_segs(pos, slot, ss, prefill);  // (P3301: the step's context rows for the drafter — layer.cc draft.ctx)
+  tree_ = tree != nullptr;
+  if (dfl_) {  // (P3301: the step's context rows for the drafter — layer.cc draft.ctx; a P813 tree step: none — side
+               // rows share positions — tree_commit writes the kept rows')
+    if (tree_) segs_.clear(), meta_.clear();
+    else dfl_segs(pos, slot, ss, prefill);
+  }
+  if (tree_) tree_plan(slot, ss, *tree);  // (model/tree.cc: the step's tree arrays, its GDP virtual sequences)
+  // P840 cert_head: a verify whose every logit row has a window (core/spec.h cert_w) and no slot asking logit_bias /
+  // logprobs (they read or move the rows beyond the draws) — the head's certified screen (layer.cc)
+  vcert_ = false;
+  if (verify && W_.cert.q8.q8 && patch::on(patch::cert_head) && spec && spec->cert && int(spec->cert_w.size()) == M &&
+      R_ == M &&
+      R_ <= W_.cert.rows && (c_.world == 1 || R_ >= kCertMinRowsTp2) && (!tl_ || tl_->idle()) &&
+      lin_sel_takes(W_.head, R_)) {
+    vcert_ = true;
+    for (float w : spec->cert_w) vcert_ = vcert_ && w >= 0.f;
+    if (vcert_) cw_ = spec->cert_w;
+  }
+  // (tests: M5N_CERT_TEST_WIN=<w> — a decode-kind step with every row's logits outside the round loop, e.g. step_prof
+  // --ab's verify widths, every row with window w)
+  if (!vcert_ && !prefill && W_.cert.q8.q8 && patch::on(patch::cert_head) && cert_test_win_ >= 0.f && R_ == M &&
+      R_ <= W_.cert.rows && (!tl_ || tl_->idle()) && lin_sel_takes(W_.head, R_) && (!spec || spec->cert_w.empty()))
+    vcert_ = true, cw_.assign(size_t(R_), cert_test_win_);
   run_step();
+  if (vcert_ && cert_stat_) cert_note();
   tok_tail();  // *opt* logit_bias / tok_lp: before anything draws from the rows
   ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
   const bool img = nv_ > 0;
@@ -412,6 +522,17 @@ void Engine::tok_tail() {
   for (int r = 0; r < R_; r++) rs[size_t(r)] = rslot_.at(size_t(lr_.at(size_t(r))));
   const bool part = vpart_ && c_.world > 1;
   tl_->tail(part ? b_->LOGH : b_->LOG, part ? vocab_r_ : kVocab, R_, rs.data(), part, s_);
+}
+
+// P840 (M5N_CERT_STAT): every 64 certified verifies, the certified head's running totals (kernels/cert CertHead::acc:
+// calls, full-head fallbacks, kept tokens, kept tiles — this rank's part) — one sync then
+void Engine::cert_note() {
+  if (++cert_steps_ % 64) return;
+  unsigned long long t[4];
+  cert_totals(W_.cert, t, s_);
+  qlog::info("cert", "rank %d · %llu certified verifies · full head %llu (%.1f %%) · kept %.1f tokens · %.1f tiles a call "
+             "(cap %d)", c_.rank, t[0], t[1], 100.0 * double(t[1]) / double(std::max(1ull, t[0])),
+             double(t[2]) / double(std::max(1ull, t[0])), double(t[3]) / double(std::max(1ull, t[0])), W_.cert.cap);
 }
 
 void Engine::put_logits(const float* rows, int R) {
@@ -513,6 +634,23 @@ void Engine::run_step() {
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
+  // P4940 / P4804 / P4805 (layer.cc): the TP2 decode layout of a decode-kind step (no taps: a tapped step reads every
+  // column on its rank), and the side stream of the decode plan's routing path (the op's own gate places it)
+  {
+    const bool dec = c_.world == 2 && !prefill_ && tap_rows_.empty() && M <= kDecMaxRows;
+    lay_q_ = dec && M <= kWsplitRows && patch::on(patch::dsa_wsplit);
+    const bool rc = patch::on(patch::moe_rcand);  // (P4945: the candidates' form — its rows up to kRcandRows)
+    // P4816 (model.h lat_): TP2 with P4940's halves this step (dsa.ux: a DSA block's carrier), world 1 ≤ 128 rows
+    lat_ = lat_on() && !prefill_ && tap_rows_.empty() && M <= kDecMaxRows && (c_.world == 1 || lay_q_);
+    const bool rh = dec && M <= (rc ? kRcandRows : kRsplitRows) && patch::on(patch::moe_rsplit);
+    lay_r_ = rh && !lat_;  // (P4804's rx rows ride the mixer's all-reduce — after a P4816 step's experts: not there)
+    lay_c_ = lay_r_ && rc;
+    lat_g_ = rh && lat_, lat_gc_ = lat_g_ && rc;  // (P4804 in a P4816 step: the halves' own gather, moe.rx)
+    side_step_ = mode == kDec && patch::on(patch::moe_route_side);
+    if (side_step_ || (mode == kDec && (patch::on(patch::dsa_idx_side) || patch::on(patch::shared_side) ||
+                                        patch::on(patch::moe_lat_side))))
+      pm.sides = true;  // (P4805 / P4806 / P4807 / P4817: each op's own gate keeps it on main when its patch is off)
+  }
   // lane sub-steps (one sequence)
   ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
   if (mode == kLanes)
@@ -533,9 +671,9 @@ void Engine::run_step() {
   }
   // inputs: the decode-size row arrays for M ≤ 128, else the prefill-size ones
   const bool small = M <= kDecMaxRows;
-  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 11));
-  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 12));
-  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 13));
+  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 12));
+  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 13));
+  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 14));
   const int S = c_.slots;
   std::vector<GdpState*> gst(size_t(kGdpLayers) * S, nullptr);
   std::vector<GdpRec*> grc(size_t(kGdpLayers) * S, nullptr);
@@ -556,10 +694,11 @@ void Engine::run_step() {
       {d_grec_, grc.data(), grc.size() * sizeof(void*)},
       {d_ldseq_, ldseq_.data(), ldseq_.size() * sizeof(DsaSeq)},
       {d_lss_, lss_.data(), lss_.size() * 4},
+      {d_cw_, cw_.data(), vcert_ ? cw_.size() * 4 : 0},
   };
   const bool graph = mode == kDec && patch::on(patch::step_graph) && !ecount_;  // (tests: expert_count eager)
   if (ecount_) esteps_++;
-  if (graph) si_.send_pinned(up.data(), int(up.size()), size_t(si_.at(11) - si_.base()), s_);
+  if (graph) si_.send_pinned(up.data(), int(up.size()), size_t(si_.at(12) - si_.base()), s_);
   else si_.send(up.data(), int(up.size()), s_);
   if (dfl_ && !meta_.empty()) {  // P3301: the context rows' metadata (≤ kDecMaxRows rows: the decode-size block)
     const bool sm = meta_.size() <= size_t(kDecMaxRows);
@@ -571,10 +710,17 @@ void Engine::run_step() {
   for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
   chk_begin(s_);
   // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial)
-  prog_.set_row(b_->bSF, long(patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
+  // (P4816, TP2: the FFN all-reduce's region — the shared rows then the up's halves, 2 · 3072 elements a row)
+  const bool lat2 = lat_ && c_.world == 2;
+  prog_.set_row(b_->bSF, long(lat2 ? 2 * kHidden : patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
+  // P4804: U's rows as the mixer's all-reduce moves them this step — U [M][3072] then the rx rows [M][kRxW] right
+  // after the step's M rows (a GDP block's moe.pack writes them; decode plans take rows from 0). P4816 (TP2): U then
+  // the experts' latent partial rows [M][768] (the GDP + MoE blocks')
+  prog_.set_row(b_->bU, long(lay_r_ ? kHidden + (lay_c_ ? kRcW : kRxW) : lat2 ? kHidden + kMoeLatent : kHidden) * 2);
   const auto& P = prog_.plan(M, pm);
   if (graph) {
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_)},
+    prog_.run(P, &graphs_,
+              {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(vcert_), long(tree_)},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
@@ -776,6 +922,16 @@ SpecTarget Engine::target() {
       return n;
     };
 #endif
+  if (dfl_) {  // P813 (model/tree.cc; whatever the patch now: the drafter fills SpecSeq::side only while it is on)
+    t.tree_verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                           const std::vector<int>& ss, const SpecTree& tr) {
+      return step(ids, pos, sl, ss, true, {}, false, true, &tr);
+    };
+    t.tree_commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>&, const std::vector<int>&,
+                           const std::vector<int>& keep, const std::vector<std::vector<int>>& path) {
+      tree_commit(q, keep, path);
+    };
+  }
   t.draft = [this](const std::vector<SpecSeq*>& q) {
     if (dfl_ && spec) {  // P3301: one drafter for the whole round (P3341's choice, or dfl_force's)
       const int d = pick_round(q);
@@ -809,6 +965,25 @@ SpecTarget Engine::target() {
       comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
     };
   }
+  if (comm_ && comm_->world() > 1) {  // P816 spec_agree (common core/spec round): rank 0's verify counts and verified
+    // drafts on every rank — the round's n ints all-gathered on the main stream (4 bytes a value, the rank order), rank
+    // 0's part back; the buffer grows to the largest round (every rank alike: the same n at the same call)
+    t.agree = [this](int* v, int n) {
+      const int W = comm_->world();
+      const size_t need = size_t(W + 1) * size_t(n) * 4;
+      if (need > agree_cap_) {
+        CUDA_CHECK(cudaStreamSynchronize(s_));
+        if (agree_buf_) CUDA_CHECK(cudaFree(agree_buf_));
+        CUDA_CHECK(cudaMalloc(&agree_buf_, need));
+        agree_cap_ = need;
+      }
+      int* send = agree_buf_ + size_t(W) * n;
+      CUDA_CHECK(cudaMemcpyAsync(send, v, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(n), s_);
+      CUDA_CHECK(cudaMemcpyAsync(v, agree_buf_, size_t(n) * 4, cudaMemcpyDeviceToHost, s_));  // (rank 0's part)
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+    };
+  }
   return t;
 }
 
@@ -836,7 +1011,66 @@ void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   if (draft) draft(q);
 }
 
-bool Engine::ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+bool Engine::ckpt_save(int slot, int id) {
+  last_.erase(id);
+  return cache_->ckpt_save(slot, id, hist_.at(slot), s_);
+}
+
+// server.checkpoint_resend (model.h): the state after a prompt's LAST step + its held last row's hidden
+bool Engine::last_save(int slot, int id) {
+  last_.erase(id);
+  if (slot < 0 || slot >= c_.slots) qlog::fail("ckpt", "last_save: slot %d", slot);
+  const long L = hist_.at(slot);
+  if (L < 1 || hold_pos_.at(slot) != L - 1 || !has_drafter() || cache_->rec_pending(k_gdp_, slot)) {
+    cache_->ckpt_drop(id);  // (no held prompt row: not right after its LAST step)
+    return false;
+  }
+  if (!cache_->ckpt_save(slot, id, L, s_)) return false;
+  std::vector<bf16> h(kHidden);
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), hold_ + size_t(slot) * kHidden, kHidden * 2, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  last_[id] = {L, std::move(h)};
+  return true;
+}
+
+long Engine::last_load(int slot, int id) {
+  const auto it = last_.find(id);
+  if (slot < 0 || slot >= c_.slots || it == last_.end() || cache_->ckpt_pos(id) != it->second.first ||
+      cache_->ckpt_slot(id) != slot)
+    return -1;
+  const long L = it->second.first;
+  const long q = ckpt_restore(slot, id);  // (the caches, the history; the drafter rewound, P4820's stages stale)
+  if (q < 0) return q;
+  if (q != L) qlog::fail("ckpt", "last_load: buffer %d restored at %ld, saved at %ld", id, q, L);
+  // the held row as the LAST step left it: Engine's (mtp_after_step) and the MTP's (Mtp::feed)
+  bf16* hr = hold_ + size_t(slot) * kHidden;
+  CUDA_CHECK(cudaMemcpyAsync(hr, it->second.second.data(), kHidden * 2, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  hold_pos_[slot] = L - 1;
+#if M5N_MTP
+  if (mtp_) mtp_->hold(slot, L - 1, hr);
+#endif
+  // logit row 0: the step's head op (layer.cc head.screen's row gather + head.lm without vcert_ — a prompt step never
+  // certifies) on that one row — lin_forward_f32, fp32 logits (TP2: this rank's vocabulary half, then the halves
+  // gathered as the op's collective; world 1: the whole vocabulary straight into LOG) — then the step's tail
+  Bufs& b = *b_;
+  const bool solo = c_.world == 1;
+  CUDA_CHECK(cudaMemcpyAsync(b.HR, hr, kHidden * 2, cudaMemcpyDeviceToDevice, s_));
+  vpart_ = false, vcert_ = false;
+  lin_forward_f32(W_.head, b.HR, solo ? b.LOG : b.LOGH, 1, s_);
+  if (!solo) {
+    const long hw = long(kVocabHalf) * 4;
+    const AgPiece pp{b.LOGH, b.LOG, hw, 2 * hw, 0, hw, int(hw)};
+    comm_->all_gather_rows(&pp, 1, 1, s_);
+  }
+  lr_.assign(1, 0), rslot_.assign(1, slot), R_ = 1;
+  tok_tail();
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+#if M5N_MTP
+  if (mtp_) CUDA_CHECK(cudaDeviceSynchronize());  // (the drafter's stream: its held row copied before its next draft)
+#endif
+  return L;
+}
 
 // server.checkpoint_inside: this step's save (model.h ckpt_inside). Refused — buffer q.id emptied — unless the step is
 // a prompt piece of q.slot's sequence alone with P146 and d (q.at rounded down to kCiAlign) lies in its rows'
@@ -846,6 +1080,7 @@ void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::ve
   const long d = q.at - q.at % kCiAlign;
   const bool one = slot.size() == 1 && slot[0] == q.slot;
   const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
+  last_.erase(q.id);
   if (!(one && prefill && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
       !cache_->ckpt_save(q.slot, q.id, d, s_)) {
     cache_->ckpt_drop(q.id);
@@ -918,6 +1153,32 @@ std::vector<double> Engine::mem_free() {
                patch::on(patch::graph_cache) ? c_.graph_cap : 32, graphs_.made(), graphs_.made() - long(graphs_.held()));
   }
   return f;
+}
+
+std::string Engine::draft_lr(const std::string& dir, long tag) {
+  std::string why = "no drafter";
+#if M5N_MTP
+  if (mtp_) why = dir.empty() ? "no factor files" : mtp_->lr_load(dir, false);
+#endif
+  const auto ok = all_ranks(*comm_, why.empty() ? 1.f : 0.f, s_);
+  const auto tg = all_ranks(*comm_, float(tag & 0xffffff), s_);
+  for (size_t r = 0; r < ok.size(); r++)
+    if (ok[r] < 0.5) return why.empty() ? "rank " + std::to_string(r) + ": no factor files of its own" : why;
+#if M5N_MTP
+  why = mtp_->lr_load(dir, true);
+  if (!why.empty()) qlog::fail("mtp", "P3306: %s (after every rank checked its files)", why.c_str());
+#endif
+  if (*std::min_element(tg.begin(), tg.end()) != *std::max_element(tg.begin(), tg.end()))
+    qlog::warn("mtp", "rank%d · P3306: the ranks' factors differ (each built from its own draft states)", c_.rank);
+  return "";
+}
+
+void Engine::draft_gdump(const std::string& prefix, int cap) {
+#if M5N_MTP
+  mtp_gdump(prefix, cap);
+  if (mtp_) mtp_->drop_graphs(false);
+#endif
+  if (dfl_) dfl_->d.drop_graphs();
 }
 
 double Engine::mem_reclaim(const std::function<void()>& also) {

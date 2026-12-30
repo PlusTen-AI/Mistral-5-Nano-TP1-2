@@ -71,6 +71,15 @@ namespace PLUS_NS {
 constexpr int kMaxSeqRows = kGdpRecRows;
 static_assert(kMaxSeqRows == 16, "server/model.py VERIFY_ROWS names this value");
 constexpr int kMtpDrafts = 3;     // the official num_speculative_tokens (server/model.py DRAFTS)
+// P813 spec_tree (model/tree.cc): side chains a tree step holds at most (each a GDP virtual sequence with its own verify
+// records: kGdpLayers × kGdpRecRows rows — 21.8 MiB a chain a rank at TP2, 43.6 at world 1) and a tree sequence's rows
+// at most (its spine ≤ kMaxSeqRows, side rows after; each chain a path of ≤ kMaxSeqRows rows)
+constexpr int kTreeChains = 8;
+constexpr int kTreeSeqRows = 32;
+constexpr int kTreeSide = 48;  // side candidates a sequence the drafter ranks (core/drafter.h Switches::tree)
+// a tree row's path entries at most (its depth + 1 ≤ kMaxSeqRows; kernels/dsa DsaTree path)
+constexpr int kTreePath = kMaxSeqRows;
+static_assert(kTreePath == kDsaTreePath, "kernels/dsa DsaTree's path entries");
 constexpr int kDecMaxRows = 128;  // a decode-kind step's rows (kernels' dec limit)
 constexpr int kMaxLanes = 16;
 constexpr int kCiAlign = 64;  // server.checkpoint_inside: the saved point's multiple (an indexer-key row's tokens)
@@ -153,9 +162,13 @@ class Engine {
   // advancing (commit() keeps a prefix). Logit rows: every row (all_logits, M ≤ logit_rows), else `rows` (step rows,
   // any order) if not empty, else the last row of each sequence. Returns device fp32 [R][kVocab] on both ranks (valid
   // until the next step).
+  // P813 spec_tree (model/tree.cc): tree — a verify step over tree rows (core/spec.h SpecTarget::tree_verify: pos[r]
+  // the row's depth position, tr's parents / depths / ancestor bits), its commit tree_commit
   const float* step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                     const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows, bool prefill,
-                    bool verify = false);
+                    bool verify = false, const SpecTree* tree = nullptr);
+  void tree_commit(const std::vector<SpecSeq*>& q, const std::vector<int>& keep,
+                   const std::vector<std::vector<int>>& path);
   int logit_rows_last() const { return R_; }
   const float* step_logits() const { return LOG_; }
   void put_logits(const float* rows, int R);  // the binding's split step: its logit rows given whole
@@ -177,7 +190,19 @@ class Engine {
   // [prefix] (tests/bind/disk_bind.h): a reset slot whose caches a disk load filled up to q — what ckpt_share sets
   // beyond the caches (the history, the drafter's held row and its rows' generation, the MTP's books)
   void disk_placed(int dst, long q);
-  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  void ckpt_drop(int id) { last_.erase(id), cache_->ckpt_drop(id); }
+  // server.checkpoint_resend (the binding's *opt* last_save / last_load; Mistral 5 Flash's form): right after a LAST
+  // step that ended slot's prompt (its last row held for the drafter, no spec_begin yet), its state at the prompt's end
+  // L — every cache and state as the step left them: the DSA KV and index keys, the GDP states (no records pending
+  // after a prompt step), the MTP's KV and keys, P3301's DFlash-2 rings (Caches ring kind: the whole ring once L ≥ its
+  // rows) — into buffer id, and the held row's final-norm hidden (the lm_head's input and the drafter's source, [3072]
+  // bf16) on the host beside it → false: buffer id empty (no held row, no pool chunks). last_load: buffer id restored
+  // into slot (ckpt_restore), the hidden put back as that LAST step left it — the drafter's held row at L − 1 and logit
+  // row 0 from it by the step's head op (lin_forward_f32 on one row; TP2 the vocabulary halves gathered) and its
+  // logit_bias / tok_lp tail — so spec_begin(slot, …, lrow 0) draws the first token and drafts (the MTP's from the held
+  // row, DFlash-2's from its restored ring) as after the cold read's LAST step → L, or −1 (nothing changed)
+  bool last_save(int slot, int id);
+  long last_load(int slot, int id);
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
@@ -220,7 +245,10 @@ class Engine {
   // rates r_1 … r_15; mtp — an MTP round's ms on the same verify points (the chooser's: the MTP's own lengths keep
   // Mtp::set_cost's table)
   // all: (tests — the rates' measurement) every DFlash-2 draft verified (the table and the rule not used)
-  void set_dfl_cost(const DflCost& dfl, const DflCost& mtp, bool all = false) { dcost_ = dfl, mcost_ = mtp, dall_ = all; }
+  void set_dfl_cost(const DflCost& dfl, const DflCost& mtp, bool all = false) {
+    dcost_ = dfl, mcost_ = mtp, dall_ = all;
+    tree_cost();  // (P813's table from it: model/tree.cc)
+  }
   // tests (conc_prof dfl=): −1 the chooser (P3341; off: DFlash2), 0 every round on the MTP, 1 every round on DFlash2
   void dfl_force(int f);
   std::map<std::string, double> pick_stats(bool reset);  // the [pick] counters (binding spec_stats)
@@ -244,9 +272,10 @@ class Engine {
   // the tokens after each sequence's last row of the next step (−1 / not given = not known yet: the drafter holds the
   // row) — consumed by step()
   std::vector<int> next_after;
-  // vision (model/vision.h): the tower on the rank that holds it (null on the other); set_input_embeds: the next
-  // step's rows whose input embedding is the given one (prompt rows: image tokens), emb device bf16 [rows][3072] on the
-  // tower's rank (the staging rows), null on the other (zeros: the all-reduce gives the rows exactly). The next step()
+  // vision (model/vision.h): this rank's part of the tower (the whole on rank 0, or with P4818 vis_csplit a column half
+  // on each rank; null on a rank without one); set_input_embeds: the next step's rows whose input embedding is the
+  // given one (prompt rows: image tokens), emb device bf16 [rows][3072] on the rank with the tower's output (rank 0:
+  // the staging rows), null on the other (zeros: the all-reduce gives the rows exactly). The next step()
   // only (a prompt step: eager, no lanes, never the decode path's graph).
   Vision* vision() { return vis_.get(); }
   void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
@@ -297,6 +326,13 @@ class Engine {
   // (the binding's: e.g. torch's cached blocks), then the heap's free pages back to the system (malloc_trim — rank 0:
   // the server's Python heap too)
   double mem_reclaim(const std::function<void()>& also = {});
+  // P3306 / P3307 (server/lrbuild.py; binding draft_lr): the draft head's factor in dir (tools/draft_lowrank.py) checked
+  // on every rank, then attached on every rank or on none → "" or why not ("no drafter", "no factor files", "rank R: no
+  // factor files of its own", the MTP's lr_load reason); tag (lr_b.bin's sha256, 24 bits) compared across the ranks
+  std::string draft_lr(const std::string& dir, long tag);
+  // (binding draft_gdump / draft_gdump_rows: model/mtp.h mtp_gdump — the draft graphs dropped when it starts, so every
+  // draft call runs the dump)
+  void draft_gdump(const std::string& prefix, int cap);
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
   size_t kv_held(int slot) const { return cache_->held(slot); }
@@ -321,6 +357,8 @@ class Engine {
   int g_heads_ = kGdpH, g_n_ = kGdpN, g_core_ = kGdpCore;
   int ffn_dense_ = kDenseHidden / 2, ffn_shared_ = kSharedHidden / 2, vocab_r_ = kVocabHalf;
   std::unique_ptr<Weights> w_;
+  int* agree_buf_ = nullptr;  // P816 (target().agree): [world + 1][n] ints — gathered, then this rank's
+  size_t agree_cap_ = 0;
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
@@ -337,6 +375,8 @@ class Engine {
   std::vector<DsaKeys> keys_;
   // workspaces
   GemmWs gws_;
+  GemmWs gws_idx_;  // P4806 dsa_idx_side: dsa.iq's on side stream 2 (decode rows; a GEMM's state is its stream's)
+  GemmWs gws_sh_;   // P4807 shared_side: sh.w1's on side stream 3 (decode rows)
   MoeScratch* msc_ = nullptr;
   // the expert-count probe (expert_count): [kBlocks][2] (experts, bytes) on the device, the steps counted, the last take
   bool ecount_ = false;
@@ -379,12 +419,47 @@ class Engine {
   int pick_round(const std::vector<SpecSeq*>& q);  // the round's drafter (0 MTP, 1 DFlash2)
   int pick_first() const;                           // a reply's first drafts' drafter
   std::vector<int> dfl_len(const std::vector<SpecSeq*>& q) const;
+  // ---- P813 spec_tree (model/tree.cc; nothing below runs while the patch is off: no side candidates, no tree step) --
+  TreeCost tcost_;           // the tree rows' table (dcost_'s; tree_cost)
+  void tree_cost();
+  void tree_lengths(const std::vector<SpecSeq*>& q, const std::vector<int>& n) const;  // dfl_len's side / walk rows
+  bool tree_ = false;        // this step is a tree verify
+  int tbp_ = 0, tvcap_ = 0;  // its GDP virtual sequences (padded) and their rows' bound
+  bool tree_made_ = false;
+  void tree_alloc();
+  void tree_plan(const std::vector<int>& slot, const std::vector<int>& ss, const SpecTree& tr);
+  // a tree step's index positions (tree.cc): the first chain at p0 + j; a side row past its parent's index on the rank
+  // that owns its depth position p0 + depth (so every token a row sees sits on the rank, and in the order, of the
+  // chain of its path — TP2's position split: the attention's partials and their merge are the chain's)
+  void tree_index(const std::vector<int>& pos, const std::vector<int>& ss, const SpecTree& tr, std::vector<int>& ipos) const;
+  StepInputs ti_;            // the tree step's device arrays (tree_plan; one copy a step)
+  int *d_tp0_ = nullptr, *d_tself_ = nullptr, *d_vrow_ = nullptr, *d_vown_ = nullptr, *d_vss_ = nullptr;
+  int* d_tpath_ = nullptr;   // [kDecMaxRows][kTreePath] each row's path's index positions (−1 after)
+  DsaSeq* d_tdseq_ = nullptr;  // [kDecMaxRows] a tree step's DSA view: each row a sequence of its own at its index
+  int *d_vnp_ = nullptr, *d_vn_ = nullptr;
+  GdpState** d_vst_ = nullptr;   // [kGdpLayers][tbp_]
+  GdpRec** d_vrc_ = nullptr;
+  GdpRec* d_trec_tbl_ = nullptr;  // [kGdpLayers][kTreeChains] the side chains' records (in trec_)
+  void* trec_ = nullptr;
+  uint8_t *tskv_ = nullptr, *tskeys_ = nullptr;  // the side rows of the DSA caches [kDsaLayers][kDecMaxRows]
+  int* d_tzero_ = nullptr;   // [kDecMaxRows] zeros (the side rows' slot)
+  DsaTree dtree_;            // this step's rows (device arrays) for kernels/dsa
+  DsaKv tree_side_kv(int dsa_layer) const;      // the side rows (nrank 1 views: step row m at local m of slot 0)
+  DsaKeys tree_side_keys(int dsa_layer) const;
+  DsaTreeSide tside_;        // the commit's moves (kernels/dsa dsa_tree_move)
+  StepInputs tc_;            // tree_commit's arrays: moves [kDecMaxRows][3], gather rows, the record spans
+  // the last tree step: per step row its owner virtual sequence and that sequence's side chain (−1: the slot's own
+  // records), the sequences' row starts
+  std::vector<int> town_, tchain_, tss_;
   void dfl_commit(const std::vector<SpecSeq*>& q, const std::vector<int>& n, const std::vector<int>& keep);
   void dfl_segs(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& ss, bool prefill);
   std::vector<MtpRowsT> mrows_;  // the last commit's kept rows (the next draft())
   bool mrows_open_ = false;
   bf16* hold_ = nullptr;         // per slot the held last row's hidden [slots][3072]
   std::vector<long> hold_pos_;   // its position (−1 none)
+  // server.checkpoint_resend (last_save): buffer id → (its position L, the held row's hidden bytes) on the host; gone
+  // when the buffer is saved over or dropped through this class (ckpt_save, ci_begin, ckpt_drop)
+  std::map<int, std::pair<long, std::vector<bf16>>> last_;
   // the step's device inputs (StepInputs blocks)
   int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_npend_ = nullptr;
   int* d_lss_ = nullptr;                // [kMaxLanes][2] lane seq_start {0, n} + [2][2] checkpoint_inside pieces
@@ -400,6 +475,32 @@ class Engine {
   int M_ = 0, B_ = 0, R_ = 0, maxpos_ = 0;
   int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
   bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
+  // this step's TP2 decode layout (run_step; layer.cc): P4940 dsa_wsplit's halves (lay_q_), P4804 moe_rsplit's halves
+  // (lay_r_: U's all-reduce rows then carry the rx rows), and P4805's routing path on a side stream (side_step_: a
+  // decode plan with sides — the route then runs in moe.pack, the join's plain kernel). Decode-kind steps only (never a
+  // prompt step, a lane or a tapped step), so each holds for every call of the step
+  bool lay_q_ = false, lay_r_ = false, side_step_ = false;
+  // P4945 moe_rcand (with lay_r_): the halves carried as each rank's ten candidates (kernels/moe kRcW rx rows, 64-B
+  // records in dsa.ux) instead of its 256 logits — then lay_r_ holds up to kRcandRows rows
+  bool lay_c_ = false;
+  // P4816 moe_lat_mix (run_step; layer.cc): this decode-kind step runs the routed experts right after the routing (on
+  // side stream 1 beside the mixer with P4817) and their latent partial rides the mixer's collective (TP2: a GDP
+  // block's U rows then the latent rows [M][768] in its all-reduce, a DSA block's RP slots in dsa.ux's gather; world 1:
+  // RP, no collective) — the latent norm + the up's output halves before the FFN all-reduce (TP2). Decode-kind steps of
+  // ≤ kLatRows rows only (TP2: P4940's, its gather the DSA blocks' carrier), no taps, P4670 on, P4805 off. lat_g_
+  // (P4804 in such a step, ≤ its rows): the router / down halves gathered on main before the route (moe.rx: the mixer's
+  // collective comes after the experts' fork) — lat_gc_ with P4945's candidate records
+  bool lat_ = false, lat_g_ = false, lat_gc_ = false;
+  bool lat_on() const;  // the patch state's part (plans: o.weights, coll.on)
+  // P4946 ar_wres / P4947 ar_lnorm (layer.cc ar.mix / ar.ffn / ar.lat): the layer whose boundary step / latent norm the
+  // fused all-reduce just ran (wr.attn / wr.ffn / moe.norm then skip their call; −1: none) — set and read while a plan
+  // is issued (eager or captured), in table order
+  int wf_mix_ = -1, wf_ffn_ = -1, wf_lat_ = -1;
+  int wf_route_ = -1;  // P4948 ar_route: the layer whose route ar.mix's kernel just ran (moe.route.x skips)
+  // the rows a step takes them at (C–D 12-29 lay p2 / p3, group_prof verify walls): P4940 faster at every width measured
+  // (1 … 64 rows: −0.4 … −0.2 ms), P4804 at ≤ 16 rows (−0.1 … −0.2 ms; 32 rows +0.1, 64 rows +0.3: its rx rows grow U's
+  // all-reduce with the rows while the weight bytes it saves do not)
+  static constexpr int kWsplitRows = 64, kRsplitRows = 16, kRcandRows = 64;
   // P4820 dsa_rsplit (layer.cc; Mistral 5 Flash's form): this step's rows [0, rs_split_) take the DSA row split (a
   // one-sequence prompt step: its rows below kRsMaxPos) — slot rs_slot_ from position rs_p0_; the stages lack the
   // peer's rows from rs_from_ (rs_gather fetches rs_from_ … rs_p0_ − 1 a layer). The stages ([kDsaLayers][kRsStageRows]
@@ -421,6 +522,15 @@ class Engine {
   std::vector<int> vrows_;
   bool prefill_ = false, verify_ = false;
   bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
+  // P840 cert_head: this verify's head is the certified screen (layer.cc head.screen / head.lm; graph key); cw_ the
+  // rows' windows (Spec::cert_w → d_cw_, in si_), d_crm_ every rank's screen maxima [logit_rows][world][4]
+  bool vcert_ = false;
+  std::vector<float> cw_;
+  float *d_cw_ = nullptr, *d_crm_ = nullptr;
+  long cert_steps_ = 0, cert_fall_ = 0, cert_kept_ = 0, cert_tiles_ = 0, cert_rows_ = 0;  // M5N_CERT_STAT
+  void cert_note();
+  float cert_test_win_ = -1.f;  // M5N_CERT_TEST_WIN (tests: verify steps outside the round loop certified with it)
+  bool cert_stat_ = false;  // M5N_CERT_STAT: the certified head's running totals, a line every 64 certified verifies
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<DsaSeq> dseq_, ldseq_;
   std::vector<int> lss_, lane_maxpos_;

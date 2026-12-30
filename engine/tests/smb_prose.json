@@ -1,0 +1,28 @@
+{
+ "_note": "sparkmodelbench P4 (RigMark prompts 1.0.0) prose lane as its decode requests send it: the system prompt, 'Request nonce: <32 hex>' + the workload, effort low, temperature 0 (top_p 1). conc_prof --replies (--ctx 0). Nonce: sha256('m5n-tree:decode:prose:<i>')[:32].",
+ "requests": [
+  [
+   {
+    "role": "system",
+    "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+   },
+   {
+    "role": "user",
+    "content": "Request nonce: 9358fa6c68322ced3f119e46e409a140\n\nWrite a thoughtful internal engineering memo of roughly 700 words. A small team must decide whether to buy more local AI hardware or improve utilisation of what it owns. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists."
+   }
+  ]
+ ],
+ "warm": [
+  {
+   "role": "user",
+   "content": "Reply with one word: ok."
+  }
+ ],
+ "effort": "low",
+ "sampling": {
+  "temperature": 0,
+  "top_p": 1.0,
+  "top_k": -1,
+  "min_p": 0.0
+ }
+}

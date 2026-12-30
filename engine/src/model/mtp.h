@@ -75,6 +75,7 @@
 #include <cuda_runtime.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/cache.h"
@@ -108,6 +109,10 @@ struct MtpCfg {
   bool t_all = false;          // tests: upload both heads (and P3320's NVFP4 layer copies)
   bool graphs = true;          // draft(): one CUDA graph per shape (GraphCache)
   size_t graph_cap = 64;       // graphs kept (least recently used out)
+  // P3306 mtp_lrhead / P3307 dfl_lrhead: the draft head's rank-R factor (tools/draft_lowrank.py; empty: none) — a
+  // folder of lr.json, lr_a.bin [vocab][R] and lr_b.bin [R][3072] (bf16); read at upload when given
+  std::string lr_dir;           // (the test hook M5N_DRAFT_LR; the server attaches at run time: Mtp::lr_load)
+  int lr_rows = 0;             // rows of a head_lr() call at most (the second drafter's 16 · slots)
 };
 
 // What the target lends (owned by the model; valid while the drafter lives).
@@ -166,12 +171,25 @@ class Mtp {
   void reset(int slot, long q = 0);
   // a prefix checkpoint restored the slot to history q: the drafter's rows ≥ q are gone (a held row is dropped)
   void rewind(int slot, long q);
+  // server.checkpoint_resend (Engine::last_load): the slot's prompt row at pos held again with hidden h (device bf16
+  // [3072]) — as feed() leaves a prompt's last row whose next token is not known yet
+  void hold(int slot, long pos, const bf16* h);
   // the draft graphs (nothing in flight): keep_pinned false every one destroyed, true all but the warm-up's (pin_graphs)
   void drop_graphs(bool keep_pinned = false);
   void pin_graphs();            // the draft graphs held now: the warm-up set drop_graphs(true) keeps
   size_t graphs_held() const;   // draft graphs held
   // the draft-only NVFP4 copy of this rank's lm_head half (null: not made) — the second drafter's head hook (P3301)
   const Lin* head_nvfp4() const;
+  // P3307 dfl_lrhead (the second drafter's head hook): out [M][vocab_rows] fp32 = this rank's part of the draft head's
+  // shortlist logits — the factor's top lr.json k_dfl / tp of the part, their values from the NVFP4 copy's own rows,
+  // every other −inf — on stream s; false (nothing run) when the factor is not loaded, the patch is off or M > lr_rows
+  bool head_lr(const bf16* h, int M, float* out, cudaStream_t s);
+  int lr_rank() const;          // the factor's rank R (0: none loaded)
+  // P3306 / P3307: the factor in dir (tools/draft_lowrank.py's lr.json, lr_a.bin, lr_b.bin) — commit false: its lr.json
+  // and file sizes checked; true: read (this rank's rows of A) and used from the next draft call (Engine::draft_lr,
+  // server/lrbuild.py; the test hook MtpCfg::lr_dir at load) → "" or why not ("no NVFP4 draft head copy …", "a factor is
+  // attached already", a file's problem)
+  std::string lr_load(const std::string& dir, bool commit);
   size_t graph_cap() const;     // … at most (MtpCfg::graph_cap)
 
   // ---- tests -----------------------------------------------------------------------------------------------------
@@ -191,5 +209,13 @@ class Mtp {
  private:
   std::unique_ptr<Impl> p_;
 };
+
+// P3306 / P3307's draft states for the factor (server/lrbuild.py at the first start; the test hook M5N_PROF_GDUMP):
+// prefix non-empty — the MTP's head inputs and the second drafter's hook rows from now on into rings of cap rows (cap ≤
+// 0: as before; the hook's every 4th), written to <prefix>.r<rank>.bin / <prefix>.dfl.r<rank>.bin; "" — off: the rows not
+// yet written appended, the rings freed (draft graphs captured meanwhile hold the dump's kernel: drop them).
+// mtp_gdump_rows: the rows in both rings (synchronizes the device)
+void mtp_gdump(const std::string& prefix, int cap);
+long mtp_gdump_rows();
 
 }  // namespace PLUS_NS

@@ -21,6 +21,23 @@ WORLDS = (1, 2)
 DRAFTS = 3   # the MTP layer applied three times (the card's num_speculative_tokens 3; engine model.h kMtpDrafts)
 
 
+def _patch_on(name, default):
+    """a patch's state in this process's XX_PATCHES (its patches.def default unless named there)"""
+    import os
+    try:
+        import names  # (server/names.py, stdlib only)
+        key = names.env("PATCHES")
+    except Exception:  # noqa: BLE001 (a test that imports this file alone)
+        key = "M5N_PATCHES"
+    on = default
+    for x in os.environ.get(key, "").replace(" ", "").split(","):
+        if x in ("+" + name, name):
+            on = True
+        elif x == "-" + name:
+            on = False
+    return on
+
+
 def _dflash2_on():
     """patch 3301 dflash2 (ON by default, 12-25) in this process's XX_PATCHES — the second drafter (engine model/dflash.h:
     tlwu's DFlash-2, a 16-row block = 15 drafts a round) beside the MTP; the launcher sets XX_PATCHES from [patches] and
@@ -62,6 +79,15 @@ PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a seque
 # grid from position 0; a cut elsewhere starts a chunk there and changes its bits), so a restored prefix and a fresh
 # read run the same chunks.
 CKPT_ALIGN = 64
+
+# MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): at TP2 a
+# one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
+# several sequences by the position split (pages of 256 positions a rank: kernels/dsa kDsaPage, two partials folded) —
+# the same bits only while every key lies on rank 0 (P4820's gate: prompts ≤ 256 tokens on = off bitwise;
+# engine/tests/pack_check.py: 43 / 50 / 256-row prompts packed = alone, 700 / 4,800 printed). World 1 the same limit
+# (one constant). The short prompts a burst brings (sparkDash's decode prompts, a chat's first turn) share one step;
+# longer ones are read alone
+PACK_MAX_POS = 256
 
 # MODEL: engine binding methods (no arguments) called after eng.init, in this order, before draft_init and the KV pool
 # — through the command link on rank 0 (the other ranks replay them); e.g. host-resident tables, a second weight set.
@@ -314,16 +340,30 @@ ENGINE_GIB_W1 = 62.5
 # round loop's q rows for 15 drafts instead of 3 and 128 logit rows: ~0.3] — and to a slot its rings (2176 rows × 512 B ×
 # 5 layers a rank at world 2, × 1024 B at world 1)
 DFL_GIB = {2: 0.9, 1: 1.1}
+# P840 cert_head: the head's INT8 screen (kernels/cert: 1 B + a fp16 scale / 32 a weight + the bound's fp32 a row) —
+# 262,144 × 3,072 at world 1 (0.80 GiB)
+CERT_GIB = {2: 0.41, 1: 0.81}
+CERT_DEFAULT = True  # (patches.def P840's default)
+# P4818 vis_csplit (TP2, read at load: the vision tower split by columns over the ranks, model/vision.h): rank 0 holds
+# 1.59 GiB of the tower's weights instead of 3.11 (tools/tensor_table.py's d0 halves), rank 1 the other 1.53 and the
+# call buffers the donors do not hold (+0.28, as rank 0's) — the engine's own sizes (an estimate until a start measures
+# it: the "vision" and "ready · MemAvailable" lines of each rank)
+VIS_CSPLIT_GIB = {0: -1.52, 1: 1.53 + 0.28}
+VIS_CSPLIT_DEFAULT = True  # (patches.def P4818's default)
 DFL_SLOT_BYTES = {2: 5 * 2176 * 512, 1: 5 * 2176 * 1024}
 if _dflash2_on():
     SLOT_BYTES = {w: SLOT_BYTES[w] + DFL_SLOT_BYTES[w] for w in SLOT_BYTES}
 
 
 def engine_gib(chunk, rank=0, world=2):
-    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2: rank 1 holds no vision tower;
-    world 1: the one rank holds every tensor — ENGINE_GIB_W1) — with P3301 DFlash-2's share (DFL_GIB)."""
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2: rank 1 holds no vision tower —
+    with P4818 vis_csplit a column half on each rank, VIS_CSPLIT_GIB; world 1: the one rank holds every tensor —
+    ENGINE_GIB_W1) — with P3301 DFlash-2's share (DFL_GIB)."""
     base = ENGINE_GIB_W1 if world == 1 else ENGINE_GIB - (2.9 if rank else 0.0)
-    return base + max(0, chunk - 4096) * CHUNK_GIB / 4096 + (DFL_GIB[1 if world == 1 else 2] if _dflash2_on() else 0.0)
+    if world == 2 and _patch_on("vis_csplit", VIS_CSPLIT_DEFAULT):
+        base += VIS_CSPLIT_GIB[1 if rank else 0]
+    return (base + max(0, chunk - 4096) * CHUNK_GIB / 4096 + (DFL_GIB[1 if world == 1 else 2] if _dflash2_on() else 0.0)
+            + (CERT_GIB[1 if world == 1 else 2] if _patch_on("cert_head", CERT_DEFAULT) else 0.0))
 
 
 # MODEL: checks/server_check.py — the media the model reads ("image", "video"; () = text only) and the prompt rows of
@@ -343,3 +383,114 @@ ANSWER_FRAME = 0
 # [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
 # own (a cold prompt's tok/s, TP2 128K, README)
 PREFIX_PREFILL_TPS = 7667
+
+
+# ---- P3306 mtp_lrhead / P3307 dfl_lrhead's draft factor (server/lrbuild.py, common) -----------------------------------
+# A rank-256 factor of the MTP's NVFP4 draft head copy (tools/draft_lowrank.py: lr.json, lr_a.bin [262144][256],
+# lr_b.bin [256][3072] bf16 — the rrr fit of real draft-head inputs, A bf16, shortlists 2,048 / 256 in 2 slices). The
+# first start of a checkpoint: the engine cache (/work/cache/lr/<key>) → attach; else the published one (LR_RELEASE: in
+# paths.weights/mistral-5-nano/lr256/ when ./start.sh download put it there, else fetched from the repo at its pinned commit),
+# sha256 checked → attach; else made here (lrbuild: the calibration replies with the draft states dumped, then the tool);
+# anything failing: one warning, the patches stay off, serving goes on. M5N_LR_NO_FETCH=1 skips the published one (the
+# build measured); M5N_DRAFT_LR=<dir> (tests; "off": none) is read at load instead and none of this runs.
+LR_PATCH, LR_TAG, LR_HIDDEN = "mtp_lrhead", "P3306", 3072
+LR_FILES = ("lr_a.bin", "lr_b.bin")
+# the checkpoint's head the published factor was made for (_head_ident of mistralai/NemoChonk-Nano-95B-A7B-Preview @
+# 734979ee: its output.weight) — and the factor: (repo, revision, folder, file → (bytes, sha256), that ident); made
+# 12-29 on C–D (tools/draft_lr_make.sh: 27,636 MTP + 19,728 hook rows, held-out MTP argmax in the shortlist 0.9993,
+# min_p 0.005 mass held 0.9954)
+LR_HEAD_IDENT = "b717164cba77897615d6023e4bf1ca6b0a4494acf88d435144474188406b15bc"
+LR_RELEASE = ("Plus-Ten/draft-head-factors",
+              "4750e4a7dbcf282153c5160cd546ce45b082bd8e", "mistral-5-nano/lr256",
+              {"lr.json": (10762, "26f1596672a9d833ef1c478045b4cd8f4a5d4c1e1f803b8c99c7bbc16be7943c"),
+               "lr_a.bin": (134217728, "b467733a4b3fa40766403f4d928f452aa2983d595d8ccefcf520921899bcf194"),
+               "lr_b.bin": (1572864, "bc376d2edf577c0056972aac780aaf43479ee6b22634d7a79c95e71dc373af49")},
+              LR_HEAD_IDENT)
+# the self-build's time — the first [lr] line's "about N min" and step 2's ETA: TP2 measured (C–D 12-30 m5n-spd b5, empty
+# cache + M5N_LR_NO_FETCH: 83 replies 232 s + the tool 28 s, ready in 269 s); TP1 an estimate (its c 4 rounds ~1.7× TP2's)
+LR_BUILD_MIN = {2: 5, 1: 8}
+LR_FACTOR_S = 60
+_HEAD_ID = {}
+
+
+def _head_ident(model_dir):
+    """the draft head's identity: sha256 of the checkpoint's output.weight entry (dtype, shape, bytes) and its first and
+    last 16 MiB — 32 MiB read, not the 1.6 GB (a checkpoint whose head differs differs there)"""
+    import hashlib
+    import json
+    import os
+    import struct
+    if model_dir in _HEAD_ID:
+        return _HEAD_ID[model_dir]
+    idx = json.load(open(os.path.join(model_dir, CKPT_INDEX)))["weight_map"]
+    fn = os.path.join(model_dir, idx["output.weight"])
+    h = hashlib.sha256(b"m5n draft head v1\n")
+    with open(fn, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        e = json.loads(f.read(n))["output.weight"]
+        o0, o1 = e["data_offsets"]
+        h.update(json.dumps([e["dtype"], e["shape"], o1 - o0]).encode())
+        k = min(16 << 20, (o1 - o0) // 2)
+        for at in (o0, o1 - k):
+            f.seek(8 + n + at)
+            h.update(f.read(k))
+    _HEAD_ID[model_dir] = h.hexdigest()
+    return _HEAD_ID[model_dir]
+
+
+def lr_key(model_dir, rank, world, fmt):
+    return f"m5n-lr format {fmt} · head {_head_ident(model_dir)} · rank {rank} world {world}"
+
+
+def lr_release_ok(model_dir, ident):
+    return _head_ident(model_dir) == ident
+
+
+def lr_tool_args(states):
+    """the self-build's tool arguments beside lrbuild's (--rank 256 --states <gd.r<rank>.bin> --holdout 8): the second
+    drafter's hook rows dumped beside it, the published factor's method and A form (no search: the time), fewer probes"""
+    import os
+    b = os.path.basename(states)  # (gd.r<rank>.bin → gd.dfl.r<rank>.bin: model/mtp.cc mtp_gdump's second file)
+    d = os.path.join(os.path.dirname(states), "gd.dfl." + b[3:]) if b.startswith("gd.r") else ""
+    return (["--dstates", d] if d and os.path.isfile(d) else []) + ["--method", "rrr", "--a-fmt", "bf16",
+                                                                    "--probe-rows", "2048"]
+
+
+def download_extra(S):
+    """./start.sh download (server/control.py download_hook): the draft factor (LR_RELEASE) into the checkpoint folder's
+    mistral-5-nano/lr256/ → [(repo, revision, file, dest relative to the checkpoint folder, sha256)]"""
+    repo, rev, sub, files, _ = LR_RELEASE
+    return [(repo, rev, f"{sub}/{f}", f"{sub}/{f}", sha) for f, (_, sha) in files.items()]
+
+
+class _Eng:
+    """wrap's engine: every call forwarded, except draft_init — after it, P3306's factor attached or made
+    (server/lrbuild.py), on every rank in step"""
+
+    def __init__(self, eng, rank, S):
+        self._eng, self._rank, self._S = eng, rank, S
+
+    def __getattr__(self, name):
+        v = getattr(self._eng, name)
+        setattr(self, name, v)  # (the next lookup: a plain attribute)
+        return v
+
+    def draft_init(self, kind, args):
+        import os
+        import sys
+        f = self._eng.draft_init(kind, args)
+        import lrbuild
+        main = sys.modules.get("__main__")
+        md = getattr(getattr(main, "a", None), "model", None) or \
+            "/models/" + os.path.basename(str(self._S["paths"]["weights"]).rstrip("/"))  # (server/main.py --model)
+        lrbuild.run(self._eng, self._rank, self._S, md)
+        return f
+
+
+def wrap(eng, rank, S):
+    """MODEL (server/main.py): the engine calls of every rank through _Eng (P3306's factor at draft_init)"""
+    return _Eng(eng, rank, S)
+
+
+# MODEL (control.py): rank 0's log lines ./start.sh shows while it waits — the first start's factor (server/lrbuild.py)
+START_PROGRESS = r"^(.\[36m)?\[lr\]"

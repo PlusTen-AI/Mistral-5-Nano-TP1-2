@@ -25,6 +25,7 @@
 
 #include "core/common.h"
 #include "core/weights.h"
+#include "kernels/cert/cert.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/linear/linear.h"
@@ -53,11 +54,16 @@ struct GdpLin {
 };
 struct DsaW {
   GemmLin qkv, wo, iq;    // MXFP8 W8A8: [wq 4096 ‖ wk 256 ‖ wv 256], wo [3072][4096], indexer wq_b [512][3072]
+  // P4940 dsa_wsplit (TP2; model/rows.h views of qkv / wo, the whole's K split): q's halves (heads 0–7 / 8–15: rows
+  // 0 / 2048), [wk ‖ wv] (rows 4096 …), wo's output halves (rows 0 / 1536)
+  GemmLin qh[2], kvh, oh[2];
   Lin ikw;                // bf16 [wk 128 ‖ weights_proj 4]
   bf16 *iqn_w = nullptr, *iqn_b = nullptr, *ikn_w = nullptr, *ikn_b = nullptr;
 };
 struct MoeW {
   Lin router, down, up;   // router: fp32 output (lin_forward_f32)
+  Lin rh[2], dh[2];       // P4804 moe_rsplit (TP2; model/rows.h views): router rows 0 / 256, latent down rows 0 / 384
+  Lin uh[2];              // P4816 moe_lat_mix (TP2; model/rows.h views): the latent up's output rows 0 / 1536
   float* bias = nullptr;  // router_biases [512]
   bf16* lnorm = nullptr;  // routed_expert_norm [768]
   bf16* sc_norm = nullptr;  // shortcut_moe_pre_norm [3072]
@@ -87,6 +93,7 @@ struct ModelW {
   std::vector<BlockW> blocks;     // 40
   bf16* embed = nullptr;          // [131072][3072]: this rank's vocabulary half (rows rank · 131072 …)
   Lin head;                       // lm_head, the same rows
+  CertHead cert;                  // P840 cert_head: the head's INT8 screen and bound (kernels/cert; built when the patch is on)
   bf16* norm = nullptr;           // final norm
   Conn readout;                   // final read (read only)
   size_t bytes = 0;               // device bytes this loader allocated (Lin / GemmLin padding included)

@@ -4,6 +4,7 @@
 // with it (PLUS_GEMM_FB) but not used. The library's schedule switches at their defaults (the forms GLM measured:
 // P1015 / P1101 / P1014 / P1016 — no Nano patch numbers until a Nano measurement picks otherwise), P900 tune.
 #define PLUS_GEMM_MXBC 1
+#define PLUS_GEMM_PFMXW 1  // (P1065 pf_mxw: the prefill tile configs 7 / 17, gemm_pfmxw.cuh)
 #include "kernels/gemm/gemm_impl.cuh"
 #include "model/patches.h"
 
@@ -14,6 +15,8 @@ GemmModel gemm_model() {
   m.mx_bc = true;     // the fork's MXFP8 activation rule (wide_residual.py:88-96)
   m.relu2_c = 16.f;   // squared_relu_tanh_clamp_scale
   m.tune = patch::on(patch::tune);  // P900
+  m.pf_mxw = patch::on(patch::pf_mxw);  // P1065
+  m.pf_mxw_p = patch::on(patch::pf_mxw_p);  // P1066
   return m;
 }
 

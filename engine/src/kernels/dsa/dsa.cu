@@ -624,8 +624,82 @@ size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
   return m * size_t(std::max(rows, 1));
 }
 
+// ---- P813 spec_tree (dsa.h DsaTree) ----------------------------------------------------------------------------------
+__device__ __forceinline__ bool tree_seen(const int* path, int tok) {  // tok is one of the row's path positions
+#pragma unroll
+  for (int k = 0; k < kDsaTreePath; k++)
+    if (path[k] == tok) return true;
+  return false;
+}
+// a scored pass's rows r0 … r0 + rows − 1: each tree row's unseen tokens in [p0, self) this rank owns → the lowest key
+// at their local index (L fp32: −inf; Lk okeys: 0)
+__global__ void __launch_bounds__(32) k_tree_mask(DsaTree t, int r0, float* __restrict__ L, uint32_t* __restrict__ Lk,
+                                                  long ld, int rank, int nrank) {
+  const int m = r0 + blockIdx.x, p0 = t.p0[m];
+  if (p0 < 0) return;
+  const int self = t.self[m];
+  int path[kDsaTreePath];
+#pragma unroll
+  for (int k = 0; k < kDsaTreePath; k++) path[k] = t.path[size_t(m) * kDsaTreePath + k];
+  for (int tok = p0 + int(threadIdx.x); tok < self; tok += 32) {
+    if (dsa_owner(tok, nrank) != rank || tree_seen(path, tok)) continue;
+    const size_t o = size_t(blockIdx.x) * ld + dsa_local(tok, nrank);
+    if (L) L[o] = -INFINITY;
+    else Lk[o] = 0u;
+  }
+}
+static void tree_mask(const DsaTree& t, int r0, int rows, float* L, uint32_t* Lk, long ld, int rank, int nrank,
+                      cudaStream_t s) {
+  if (rows <= 0) return;
+  k_tree_mask<<<rows, 32, 0, s>>>(t, r0, L, Lk, ld, rank, nrank);
+  CUDA_CHECK(cudaGetLastError());
+}
+// one thread a row: the list's tokens ≥ p0 (its tail: the step's rows and the positions between them) kept only when
+// on the row's path, compacted; −1 after; the count
+__global__ void __launch_bounds__(32) k_tree_filter(int* __restrict__ idx, int* __restrict__ cnt, int M, DsaTree t) {
+  const int m = blockIdx.x * 32 + threadIdx.x;
+  if (m >= M) return;
+  const int p0 = t.p0[m];
+  if (p0 < 0) return;
+  const int* path = t.path + size_t(m) * kDsaTreePath;
+  int* row = idx + size_t(m) * kDsaLd;
+  const int n = cnt[m];
+  int e = n;
+  while (e > 0 && row[e - 1] >= p0) e--;
+  int w = e;
+  for (int i = e; i < n; i++) {
+    const int tok = row[i];
+    if (tree_seen(path, tok)) row[w++] = tok;
+  }
+  for (int i = w; i < n; i++) row[i] = -1;
+  cnt[m] = w;
+}
+// a thread block a move: every layer's KV row (528 B: 33 × 16) and index key (128 B + its 4-B scale) — the rank that
+// owns the move's token copies them from the side rows
+__global__ void __launch_bounds__(64) k_tree_move(DsaTreeSide d, const int* __restrict__ mv) {
+  const int i = blockIdx.x, slot = mv[3 * i], m = mv[3 * i + 1], t = mv[3 * i + 2];
+  for (int l = 0; l < d.layers; l++) {
+    const DsaKv& kv = d.kv[l];
+    const long row = kv_row(kv, slot, t);
+    if (row < 0) continue;  // another rank's token (and its keys: the same owner rule)
+    const uint4* s = reinterpret_cast<const uint4*>(d.skv + (size_t(l) * d.rows + m) * kDsaRow);
+    uint4* dst = reinterpret_cast<uint4*>(kv.kv + row * kDsaRow);
+    for (int v = threadIdx.x; v < kDsaRow / 16; v += blockDim.x) dst[v] = s[v];
+    const DsaKeys& K = d.keys[l];
+    const int lg = dsa_local(t, K.nrank);
+    uint8_t* blk = K.keys + ((size_t)slot * K.slot_blocks + (lg >> 6)) * idxsel::kKeyBlock;
+    const uint8_t* sb = d.skeys + (size_t(l) * (d.rows / 64) + (m >> 6)) * idxsel::kKeyBlock;
+    const uint4* ks = reinterpret_cast<const uint4*>(sb + (m & 63) * idxsel::kKeyBytes);
+    uint4* kd = reinterpret_cast<uint4*>(blk + (lg & 63) * idxsel::kKeyBytes);
+    if (threadIdx.x < idxsel::kKeyBytes / 16) kd[threadIdx.x] = ks[threadIdx.x];
+    if (threadIdx.x == 0)
+      reinterpret_cast<float*>(blk + idxsel::kBlkEnt * idxsel::kKeyBytes)[lg & 63] =
+          reinterpret_cast<const float*>(sb + idxsel::kBlkEnt * idxsel::kKeyBytes)[m & 63];
+  }
+}
+
 void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int M, int max_pos, bool prefill,
-                DsaKeys c, DsaCand* cand, void* ws, size_t ws_bytes, cudaStream_t s) {
+                DsaKeys c, DsaCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, const DsaTree* tree) {
   if (M <= 0) return;
   constexpr int LL = idxsel::list_len<R>();
   const int nmax = std::max(1, row_local(max_pos, c.rank, c.nrank));
@@ -641,6 +715,7 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     for (int r0 = 0; r0 < M; r0 += P) {
       const int rows = std::min(P, M - r0);
       iscore<1>(nmax, s, q8, wq, seqs, B, r0, rows, K, 1, nullptr, Lk, ldk, nullptr, nullptr, nullptr, nullptr, 0);
+      if (tree) tree_mask(*tree, r0, rows, nullptr, Lk, ldk, c.rank, c.nrank, s);  // (P813: the unseen at key 0)
       idxsel::k_dsel<R><<<rows, idxsel::kDselThreads, 0, s>>>(Lk, ldk, seqs, B, r0, c.rank, c.nrank,
                                                               cand + (size_t)r0 * LL, idxsel::dsel_cap<R>(), nullptr);
     }
@@ -649,6 +724,7 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
   const idxsel::Plan p = idxsel::plan_of<R>(nmax, path == 1, path == 1 ? stride_for(nmax) : 0);
   const int P = int(std::min<size_t>(M, ws_bytes / p.per_row));
   if (P < 1) qlog::fail("dsa", "select: workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
+  if (tree && p.sampled) qlog::fail("dsa", "select: a tree step on the sampled bound (prompt chunks only)");
   if (p.sampled) {  // the sampled bound: T0 from a page-strided sample, the candidates ≥ T0, their exact top 2048
     // GLM-5.3-Flash's prefill form: P2110 idx_sample_once — the sample's keys ≥ T0 appended by the T0 kernel, the
     // full pass scores only the pages outside the sample; P2113 idx_pf_hist — T0 and the candidates' top K by exact
@@ -704,6 +780,7 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
     iscore<0>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, 1, L, nullptr, p.ldl, nullptr, nullptr, nullptr, nullptr, 0);
+    if (tree) tree_mask(*tree, r0, rows, L, nullptr, p.ldl, c.rank, c.nrank, s);  // (P813: the unseen at −inf)
     IDX_CHK(s, "idx.score");
     idxsel::select_dense<R>(L, p.ldl, seqs, B, r0, rows, c.rank, c.nrank, p.nch, la, lb, cand + (size_t)r0 * LL, false,
                             s);
@@ -714,6 +791,19 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
 void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M, int* idx, int* cnt, cudaStream_t s) {
   if (M <= 0) return;
   idxsel::merge_final<R>(cand, nrank, seqs, B, M, idx, cnt, false, s);
+}
+
+void idx_tree_filter(int* idx, int* cnt, int M, DsaTree t, cudaStream_t s) {
+  if (M <= 0) return;
+  k_tree_filter<<<cdiv(M, 32), 32, 0, s>>>(idx, cnt, M, t);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_tree_move(const DsaTreeSide& d, const int* mv, int n, cudaStream_t s) {
+  if (n <= 0) return;
+  if (d.layers > kTreeLayers || d.rows % 64) qlog::fail("dsa", "tree move: %d layers, %d rows", d.layers, d.rows);
+  k_tree_move<<<n, 64, 0, s>>>(d, mv);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void idx_force_path(int path) { g_path = path; }

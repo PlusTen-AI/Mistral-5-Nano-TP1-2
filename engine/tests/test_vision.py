@@ -18,6 +18,12 @@ common vit attention's old path (head_dim 64) against another revision's vit.cu,
               batch   the small image encoded alone: its rows bitwise its rows in the two-image call (batch invariance;
                       also a second encode)
               hooks   the staging copy and put_rows bitwise
+  python3 engine/tests/test_vision.py split --model /models          P4818 vis_csplit, the column split (model/vision.h —
+      each rank a column half of every layer, rank 0 the merger + adapter; tools/tensor_table.py vision_rule) on one
+      GPU: both ranks' parts loaded from a table placed for two ranks, each run in a thread of its own, their gathers
+      host-side copies, against the whole tower (the `rep` table) on the same images: the two-image call's output rows
+      and every stage tap bitwise, and the largest image (1540 × 1540) alone bitwise; the whole tower's wall ms for it
+      (one GPU: the number the TP2 run compares with — no split speed here, the two halves share one GPU)
   <model>: the checkpoint folder (Mistral format: the vision tensors in its consolidated-*.safetensors); the table:
   <work>/dev/vision/table.tsv (written here from the file headers, every vision tensor `rep`)."""
 import argparse
@@ -97,6 +103,56 @@ def table(model):
                            lin="-")
                 fo.write("\t".join(str(row[c]) for c in cols) + "\n")
     return d, path
+
+
+def split_table(model):
+    """the vision tensors placed as the served table places them (tools/tensor_table.py vision_rule, world 2)"""
+    d, path = table(model)
+    sys.path.insert(0, os.path.join(os.path.dirname(ROOT), "tools"))
+    import tensor_table as TT  # noqa: E402
+    TT.WORLD = 2
+    out = f"{WD}/table-split.tsv"
+    with open(path) as fi, open(out, "w") as fo:
+        cols = fi.readline().rstrip("\n").split("\t")
+        fo.write("\t".join(cols) + "\n")
+        for ln in fi:
+            r = dict(zip(cols, ln.rstrip("\n").split("\t")))
+            r["tp"] = TT.vision_rule(r["name"])[3:]
+            fo.write("\t".join(r[c] for c in cols) + "\n")
+    return d, out
+
+
+def check_split(a):
+    m = mod()
+    d, tbl = table(a.model)
+    m.init(d, tbl, 4096)
+    imgs = [R.normalize(R.synthetic(1540, 1540, 1)), R.normalize(R.synthetic(616, 420, 2))]
+    whole, _ = m.encode(imgs, True)  # (first: the one-thread forwards set the kernels' state up)
+    wt = dict(m.taps())
+    _, stbl = split_table(a.model)
+    m.set_patch("vis_csplit", True)  # (P4818: read when the towers are built)
+    parts = m.split_init(d, stbl, 4096)
+    print(f"[vision] split table: rank 0 split / adapter {parts[:2]} · rank 1 {parts[2:]}")
+    ok = parts == [2, 1, 2, 0]
+    sout, _, _ = m.split_encode(imgs, True)
+    st0, st1 = dict(m.split_taps(0)), dict(m.split_taps(1))
+    same = torch.equal(whole.view(torch.int16), sout.view(torch.int16))
+    diff = [k for k in wt if k not in st0 or not torch.equal(wt[k].view(torch.int16), st0[k].view(torch.int16))]
+    d1 = [k for k in st1 if not torch.equal(st1[k].view(torch.int16), wt[k].view(torch.int16))]
+    ok &= same and not diff and not d1 and set(st0) == set(wt)
+    print(f"[vision] two-image call: out {tuple(whole.shape)} whole {sha(whole)} · split {sha(sout)} · "
+          f"{'bitwise' if same else 'DIFFER'} · taps {len(wt)} whole / {len(st0)} rank 0 / {len(st1)} rank 1, differing "
+          f"{(diff + d1)[:5] or 'none'}")
+    m.timed_encode(imgs[:1])  # (warm)
+    o1, ms = m.timed_encode(imgs[:1])
+    o2, _, _ = m.split_encode(imgs[:1], False)
+    bb = torch.equal(o1.view(torch.int16), o2.view(torch.int16))
+    ok &= bb
+    print(f"[vision] 1540x1540 alone ({o1.shape[0]} output rows, out {sha(o1)}): split bitwise whole {bb} · the whole "
+          f"tower's encode {ms:.1f} ms (one GPU)")
+    m.split_close()
+    m.close()
+    return ok
 
 
 def sha(t):
@@ -222,7 +278,7 @@ def check_tower(a):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["build", "check"])
+    ap.add_argument("what", choices=["build", "check", "split"])
     ap.add_argument("--model", default="/models")
     ap.add_argument("--old", default="", help="a folder with another revision's kernels/vision/vit.{h,cu}")
     a = ap.parse_args()
@@ -233,6 +289,10 @@ if __name__ == "__main__":
             vit_mod("old", os.path.abspath(a.old))
         print("[vision] built")
         sys.exit(0)
+    if a.what == "split":
+        ok = check_split(a)
+        print(f"[vision] split {'PASS' if ok else 'FAIL'}")
+        sys.exit(0 if ok else 1)
     ok = check_vit(a)
     ok &= check_tower(a)
     print(f"[vision] {'PASS' if ok else 'FAIL'}")

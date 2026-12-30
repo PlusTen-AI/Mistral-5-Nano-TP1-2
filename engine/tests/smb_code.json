@@ -1,0 +1,28 @@
+{
+ "_note": "sparkmodelbench P4 (RigMark prompts 1.0.0) code lane as its decode requests send it: the system prompt, 'Request nonce: <32 hex>' + the workload, effort low, temperature 0 (top_p 1). conc_prof --replies (--ctx 0). Nonce: sha256('m5n-tree:decode:code:<i>')[:32].",
+ "requests": [
+  [
+   {
+    "role": "system",
+    "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+   },
+   {
+    "role": "user",
+    "content": "Request nonce: 3a5ec29155b546cc47f83a5f3b5de0a2\n\nImplement a compact, production-quality Go package for one concurrency-safe token-bucket rate limiter. Include an injectable clock, AllowN, constructor validation, and table-driven tests using a fake clock. Return only one implementation code block and one test code block, each with its filename, and no prose. Keep the complete answer below 1,100 words."
+   }
+  ]
+ ],
+ "warm": [
+  {
+   "role": "user",
+   "content": "Reply with one word: ok."
+  }
+ ],
+ "effort": "low",
+ "sampling": {
+  "temperature": 0,
+  "top_p": 1.0,
+  "top_k": -1,
+  "min_p": 0.0
+ }
+}

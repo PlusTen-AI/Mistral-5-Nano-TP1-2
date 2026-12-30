@@ -50,6 +50,11 @@ ap.add_argument("--w2diag", action="store_true", help="--ab, P2728 diagnosis onl
 ap.add_argument("--sector", action="store_true", help="--w2diag: the sector-read probe first")
 ap.add_argument("--w1pf", action="store_true", help="--ab, world 1 only (hidden 4096): P1200 vs P2728 + P1200 under the "
                 "serving prefill tiles (P2980 + P2981) at --rows — part bitwise and µs a call")
+ap.add_argument("--fu", action="store_true", help="--ab, P2913 only: the fused prefill kernel (lat_a8_fu.cuh) against the "
+                "serving prefill path (P2981 + P2980) on the same uploads — both TP2 ranks + world 1 in the serving forms "
+                "(P2728 + P1200), rank 0 in the other w1 / w2 forms (bytes, P1200, P2728, synthetic compact w2 with and "
+                "without P2728): part fp32 + bf16 bitwise at every --rows (default 96,2048,8192), then µs a call at the "
+                "largest (rank 0 and world 1, serving forms)")
 a = ap.parse_args()
 a.rows = a.rows or ("4,16,96,8192" if a.ab else "4,16,8192")
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -235,6 +240,100 @@ if a.ab:
         m.scratch_free(sc1)
         m.experts_free(HC1)
         m.experts_free(HK1)
+        print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+        sys.exit(1 if bad else 0)
+    if a.fu:  # P2913 against P2981 + P2980 (the serving prefill path): bits on the same uploads, then µs
+        import subprocess  # the fused kernel's instances without a stack frame / local memory (cuobjdump), else not run
+        try:
+            ru = subprocess.run(["cuobjdump", "-res-usage", m.__file__], capture_output=True, text=True,
+                                timeout=300).stdout.splitlines()
+        except Exception as ex:  # noqa: BLE001
+            ru = []
+            print(f"[moe] (cuobjdump: {ex})", flush=True)
+        res = [ru[i + 1].strip().split(" CONSTANT")[0] for i, x in enumerate(ru[:-1]) if "k_fu" in x]
+        spill = [x for x in res if " STACK:0 " not in f" {x} " or " LOCAL:0 " not in f" {x} "]
+        print("[moe] k_fu resources: " + " | ".join(res), flush=True)
+        say("k_fu (P2913) built without spills (STACK 0, LOCAL 0)", bool(res) and not spill, f"{len(spill)} spill")
+        if not res or spill:
+            print("[moe] FAIL: k_fu not run (resources)", flush=True)
+            sys.exit(1)
+
+        def upl(sl, cs, dk, hidden=2048):
+            m.patch_set("moe_scale4", cs)
+            m.patch_set("moe_w2_skip", dk)
+            h = m.experts_new(hidden)
+            for e in range(512):
+                m.expert_put(h, e, *(x[e] for x in sl))
+            m.patch_set("moe_w2_skip", False)
+            kept = m.experts_finish(h)
+            return h, kept
+        s2c = torch.minimum(R[0][3].int(), R[0][3].int().amin(-1, keepdim=True) + 3).to(torch.uint8).contiguous()
+        RS = (R[0][0], R[0][1], R[0][2], s2c)  # rank 0 with w2 scales that fit the compact form (its CS path)
+        forms = []  # (name, experts, hidden, w1 / w2 compact expected)
+        for name, sl, cs, dk, hid, want in (("rank 0 P2728+P1200", R[0], True, True, 2048, 1),
+                                            ("rank 1 P2728+P1200", R[1], True, True, 2048, 1),
+                                            ("world 1 P2728+P1200", RW, True, True, 4096, 1),
+                                            ("rank 0 bytes", R[0], False, False, 2048, 0),
+                                            ("rank 0 P1200", R[0], True, False, 2048, 1),
+                                            ("rank 0 P2728", R[0], False, True, 2048, 0),
+                                            ("rank 0 P1200 w2-compact", RS, True, False, 2048, 3),
+                                            ("rank 0 P2728+P1200 w2-compact", RS, True, True, 2048, 3)):
+            h, kept = upl(sl, cs, dk, hid)  # (kept: 1 w1 compact, 2 w2 compact — which kernel form the arm runs)
+            print(f"[moe] {name}: compact scales kept {kept}" + ("" if kept == want else f" (expected {want})"), flush=True)
+            forms.append((name, h, hid))
+        del RW
+        rows = [int(x) for x in (a.rows if a.rows != "4,16,96,8192" else "96,2048,8192").split(",")]
+        sc = m.scratch_new(max(rows))
+        sc1 = m.scratch_new(max(rows), 4096)
+        gen = torch.Generator(device=dev).manual_seed(5)
+        flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        m.patch_set("moe_pf", True)
+        m.patch_set("moe_pf_dn", True)
+
+        def callf(h, hid, fu, z, ids, w, f32):
+            m.patch_set("moe_pf_fu", fu)
+            return m.experts(h, sc1 if hid == 4096 else sc, z, ids, w, f32)
+
+        for M in rows:
+            c = (torch.randn(M, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
+            lg = (c.float() @ gate.float().t()).contiguous()
+            z = (c.float() @ down.float().t()).bfloat16().contiguous()
+            ids, w = m.route(lg, bias)
+            for name, h, hid in forms:
+                d = 0
+                for f32 in (True, False):
+                    b = callf(h, hid, False, z, ids, w, f32).clone()
+                    f = callf(h, hid, True, z, ids, w, f32)
+                    d += int((b.view(torch.int16) != f.view(torch.int16)).sum())
+                say(f"M {M} {name} P2913 = P2981+P2980", d == 0, f"part fp32 + bf16: {d} halves differ")
+        M = max(rows)  # µs at the decision shape (a prompt chunk's one experts call)
+        c = (torch.randn(M, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
+        lg = (c.float() @ gate.float().t()).contiguous()
+        z = (c.float() @ down.float().t()).bfloat16().contiguous()
+        ids, w = m.route(lg, bias)
+        for name, h, hid in forms[:3:2]:  # rank 0 and world 1, serving forms
+            res = []
+            for fu in (False, True):
+                ts = []
+                for i in range((a.reps or 15) + 2):
+                    flush.zero_()
+                    e0.record()
+                    callf(h, hid, fu, z, ids, w, False)
+                    e1.record()
+                    torch.cuda.synchronize()
+                    if i >= 2:
+                        ts.append(e0.elapsed_time(e1) * 1000)
+                ts.sort()
+                res.append(f"{'P2913' if fu else 'P2981+P2980'} {ts[len(ts) // 2]:.1f} ({ts[0]:.1f}–{ts[-1]:.1f})")
+            print(f"[moe] M {M} {name} µs a call (bf16 part, median (min–max) of {a.reps or 15}, weights from DRAM): "
+                  + " · ".join(res), flush=True)
+        m.patch_set("moe_pf_fu", False)
+        m.patch_set("moe_scale4", True)
+        m.scratch_free(sc)
+        m.scratch_free(sc1)
+        for _, h, _ in forms:
+            m.experts_free(h)
         print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
         sys.exit(1 if bad else 0)
     print(f"[moe] defaults: moe_pf {m.patch_on('moe_pf')}, moe_scale4 {m.patch_on('moe_scale4')}, moe_w2_skip "

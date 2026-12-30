@@ -66,10 +66,12 @@ void rope_table(float* tab);
 void pack(const float* pix, const PatchRow* rows, int P, bf16* x, cudaStream_t s);
 // r [P][2048] (in / out; a [P][2048] added first when given), w [2048] → y [P][2048]
 void rms(bf16* r, const bf16* a, const bf16* w, bf16* y, int P, cudaStream_t s);
-// qkv [P][6144] in place: q and k of every head rotated; rows (device) for the positions, tab (device) rope_table's
-void rope(bf16* qkv, int P, const PatchRow* rows, const float* tab, cudaStream_t s);
-// gu [M][12288] → h [M][6144]
-void swiglu(const bf16* gu, bf16* h, int M, cudaStream_t s);
+// qkv [P][3 · heads · 128] in place (heads 16, or 8: a rank's in the column split — q of its heads, k, v): q and k of
+// every head rotated (each pair's arithmetic the same for any heads); rows (device) for the positions, tab (device)
+// rope_table's
+void rope(bf16* qkv, int P, const PatchRow* rows, const float* tab, cudaStream_t s, int heads = kHeads);
+// gu [M][2 · inter] (gate ‖ up) → h [M][inter] (inter 6144, or 3072: a rank's in the column split)
+void swiglu(const bf16* gu, bf16* h, int M, cudaStream_t s, int inter = kInter);
 // n [P][2048] (pre_mm_projector_norm's rows) → u [L][8192]; blocks (device int2 [L]): {the block's top-left patch
 // row, its image's patches a row}
 void merge(const bf16* n, const int2* blocks, int L, bf16* u, cudaStream_t s);

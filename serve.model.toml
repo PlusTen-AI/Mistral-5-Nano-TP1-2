@@ -7,9 +7,9 @@
 # fixed memory a slot takes beside the KV pool (server.slots), the bytes a token on each node (server.context), the
 # state one prefix checkpoint takes (server.checkpoints), the drafter (decode.draft).
 
-# MODEL: serve.toml's server.prefill_pack stays off (its common default) until the engine meets docs/iface.md's rule
-# for it (§1.3: a row's bits whatever shares its step) — then turn it on under [server] here. server.checkpoint_inside:
-# on below (the binding's fill_ckpt, §1.2).
+# server.prefill_pack (prompts ≤ server/model.py PACK_MAX_POS) and checkpoint_resend: on below (§1.3 checked by
+# engine/tests/pack_check.py; the binding's last_save / last_load). server.checkpoint_inside: on below (the binding's
+# fill_ckpt, §1.2).
 
 [paths]
 # the checkpoint's Hugging Face repo and pinned commit (./start.sh download): Mistral's own layout (params.json,
@@ -39,6 +39,20 @@ memory_idle_reclaim_s = 60
 # P146's len − 1024 point — C–D 12-18, one load, off / on by request, engine calls slot reset → first token: 8K
 # 1,348–1,354 → 1,245–1,246 ms, 16K 2,419–2,491 → 2,306–2,345 ms; restored there + the rest: the cold read's logits
 checkpoint_inside = true
+# short prompts read together share prefill calls (serve.toml server.prefill_pack; prompts of at most 256 tokens:
+# server/model.py PACK_MAX_POS — below the DSA position split's first page a prompt row has the same bits whatever rows
+# and sequences share its step; engine/tests/pack_check.py at world 2 and 1: last-row logits, first token, greedy
+# drafts, a decode step's logits of 43 / 50 / 256-row prompts packed = alone, bitwise — longer ones are read alone). No
+# gather wait (prefill_gather_ms / prefill_gather_idle_ms stay 0): a lone request never waits; only prompts already
+# waiting at a step boundary share it (sparkDash x4 12-29: four 50-token prompts read one after another, placed →
+# prefill done 53 / 134 / 219 ms). Same output (only the calls change)
+prefill_pack = true
+# the same prompt sent again restores the state its LAST step left and draws its first token from that step's row
+# (serve.toml server.checkpoint_resend; the binding's last_save / last_load: the head on the kept row, the MTP's held
+# row put back, DFlash-2's rings in the checkpoint — checked against the cold read, pack_check.py: logit row, first
+# token, drafts of either drafter and the next decode step bitwise) — no step for its last rows, which a prompt-end
+# checkpoint at the 64-row grid leaves (all of a prompt under 65 tokens: sparkDash's warm-up resend was read again, 51 ms)
+checkpoint_resend = true
 # 16 requests at once and a KV pool of about 20M tokens. The pool costs ≈ 3.0 KB a token on each node
 # (DSA KV 528 B + index key 132 B × 8 layers, half the positions a rank, + the MTP layer's: S4 measured 67.3 GiB =
 # 24.05M tokens), so 56 GiB ≈ 20M tokens; with the engine (rank 0 ≈ 36.4 GiB incl. the vision tower) and 16 slots'

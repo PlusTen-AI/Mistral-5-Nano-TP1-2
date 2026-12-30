@@ -1,0 +1,52 @@
+{
+ "_note": "sparkmodelbench P4 (RigMark prompts 1.0.0) structured lane as its decode requests send it: the system prompt, 'Request nonce: <32 hex>' + the workload, effort low, temperature 0 (top_p 1). conc_prof --replies (--ctx 0). Nonces: sha256('m5n-tree:decode:structured:<i>')[:32] (the bench's own are per comparison id).",
+ "requests": [
+  [
+   {
+    "role": "system",
+    "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+   },
+   {
+    "role": "user",
+    "content": "Request nonce: 36e76b358969e13ca9bbed756f788019\n\nReturn a JSON array containing 50 objects. Each object must have exactly the integer fields index and square, where index runs from 1 through 50 and square is index multiplied by itself. Output only valid JSON with no Markdown fence or commentary."
+   }
+  ],
+  [
+   {
+    "role": "system",
+    "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+   },
+   {
+    "role": "user",
+    "content": "Request nonce: 563f789a4e057a8808503b5c3de8b51f\n\nReturn a JSON array containing 50 objects. Each object must have exactly the integer fields index and square, where index runs from 1 through 50 and square is index multiplied by itself. Output only valid JSON with no Markdown fence or commentary."
+   }
+  ],
+  [
+   {
+    "role": "system",
+    "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+   },
+   {
+    "role": "user",
+    "content": "Request nonce: 7b796efee34986ac1af10e00b95ffb90\n\nReturn a JSON array containing 50 objects. Each object must have exactly the integer fields index and square, where index runs from 1 through 50 and square is index multiplied by itself. Output only valid JSON with no Markdown fence or commentary."
+   }
+  ]
+ ],
+ "warm": [
+  {
+   "role": "system",
+   "content": "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+  },
+  {
+   "role": "user",
+   "content": "Request nonce: 5eca04f74b1fc8276276b65d73add9c9\n\nReturn a JSON array containing 50 objects. Each object must have exactly the integer fields index and square, where index runs from 1 through 50 and square is index multiplied by itself. Output only valid JSON with no Markdown fence or commentary."
+  }
+ ],
+ "effort": "low",
+ "sampling": {
+  "temperature": 0,
+  "top_p": 1.0,
+  "top_k": -1,
+  "min_p": 0.0
+ }
+}

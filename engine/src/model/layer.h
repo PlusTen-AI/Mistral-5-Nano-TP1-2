@@ -47,6 +47,10 @@ struct Engine::Bufs {
   // back into RID / RW — 40-byte rows are not a gather's 16-byte rows): ids [10] | 8 B | w [10] | 8 B = 96 B
   uint8_t* RWP;
   bf16* Z;               // latent [768]
+  // P4804 moe_rsplit (TP2 decode): this rank's router logits [256] fp32 and latent columns [384] (kDecMaxRows rows);
+  // U's rows then carry kernels/moe's rx rows after them: U [M][3072] ‖ rx [M][kRxW] in one all-reduce (model.cc)
+  float* RLT = nullptr;
+  bf16* ZT = nullptr;
   bf16* RP;              // this rank's routed partial [768] (all-reduced in place: the latent)
   bf16* RN;              // RMSNorm₇₆₈ of it
   bf16* RT;              // routed [3072] (up_proj)
@@ -62,7 +66,11 @@ struct Engine::Bufs {
   bf16* GO = nullptr;    // GDP: the delta rule's output before the gated norm [768]
   // program buffer ids
   int bS, bE, bA, bAQ, bAQS, bC, bFQ, bFQS, bU, bY, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO,
-      bH1, bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP = -1, bTAP = -1;
+      bH1, bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP = -1, bTAP = -1,
+      bRLT = -1, bZT = -1;
+  // names only, one whole each (P4816 / P4817, layer.cc): the side experts' latent partial (U's latent rows / RP) and
+  // moe.route.g's ids / w (P4804's halves gathered in a P4816 step) — what the moved experts' fork and join wait on
+  int bLAT = -1, bLRT = -1;
 };
 
 }  // namespace PLUS_NS

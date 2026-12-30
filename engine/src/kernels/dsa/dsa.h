@@ -113,9 +113,41 @@ void idx_query(const bf16* iq, long ldq, const bf16* w, long ldw, int M, uint8_t
 // workspace bytes idx_select uses (passes of rows by what it holds; at least one row): rows a call, the largest
 // position, ranks, the step kind
 size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill);
-// this rank's lists cand [M][2048] (every row: dense rows get an empty list). max_pos ≥ every row's position.
+// P813 spec_tree (model.cc tree steps): per step row m — p0[m] its sequence's first position (−1: a chain row, nothing
+// changes), self[m] its own index position (its KV row and index key there: model/tree.cc tree_index — unique, past
+// p0 and past its parent's, on the rank that owns the row's depth position, so the tokens a row sees sit on the ranks
+// and in the order of the chain of its path), path[m][0 …] the index positions of its path (root … itself, −1 after).
+// The row sees the tokens < p0 and its path's. Its selection is the rule's over those tokens: idx_select scores it as
+// a chain row at self (tokens 0 … self) with the others in [p0, self) at the lowest key (fp32 −inf / okey 0: below
+// every real score), so the top 2048 holds every seen token the rule takes; idx_tree_filter then drops the unseen from
+// the final list (all at its end: tokens ≥ p0) — the list of the rule over the seen tokens (count ≤ 2048: every one of
+// them — the dense rule at the path's own count p0 + depth + 1), in the chain's token order.
+constexpr int kDsaTreePath = 16;
+struct DsaTree {
+  const int* p0 = nullptr;
+  const int* self = nullptr;
+  const int* path = nullptr;  // [M][kDsaTreePath]
+};
+// this rank's lists cand [M][2048] (every row: dense rows get an empty list). max_pos ≥ every row's position. tree
+// (P813, null: none): a tree step's rows (above; decode-kind steps only)
 void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int M, int max_pos, bool prefill,
-                DsaKeys c, DsaCand* cand, void* ws, size_t ws_bytes, cudaStream_t s);
+                DsaKeys c, DsaCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, const DsaTree* tree = nullptr);
+// P813: the final lists of a tree step's rows (idx [M][2048] ascending, −1 after cnt) without the tokens a row does not
+// see (above) — the same on every rank (the lists are)
+void idx_tree_filter(int* idx, int* cnt, int M, DsaTree t, cudaStream_t s);
+// P813 tree_commit's moves: a tree step's every row also stored with nrank 1 views at row m (dsa_kv_store /
+// idx_kstore with slot 0, position m — the same bytes as the cache rows: the same writers) on every rank; then move
+// i = (slot, step row m, position t) copies row m's KV row and index key from those side rows of each layer to token t
+// of the slot in the layer's caches, on the rank that owns t (a cross-rank path row needs no exchange)
+constexpr int kTreeLayers = 9;  // the DSA layers a step stores (8; the MTP's own are its feed's)
+struct DsaTreeSide {
+  DsaKv kv[kTreeLayers];
+  DsaKeys keys[kTreeLayers];
+  const uint8_t* skv = nullptr;    // [layers][rows][528]
+  const uint8_t* skeys = nullptr;  // [layers][rows / 64][8448]
+  int layers = 0, rows = 0;
+};
+void dsa_tree_move(const DsaTreeSide& d, const int* mv, int n, cudaStream_t s);
 // cand [nrank][M][2048] (rank order) → idx [M][2048] (tokens ascending, then −1), cnt [M]
 void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M, int* idx, int* cnt, cudaStream_t s);
 

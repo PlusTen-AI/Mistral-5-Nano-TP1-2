@@ -26,6 +26,7 @@
 
 namespace PLUS_NS {
 class Weights;
+struct ArRowsDesc;  // core/transport.h (kernels/comm/rdma_ar_dev.cuh)
 
 constexpr int kMoeExperts = 512, kMoeTopK = 10, kMoeLatent = 768, kMoeHidden = 4096;
 constexpr int kMoeHiddenR = kMoeHidden / 2;  // TP2: this rank's expert hidden (world 1: kMoeHidden, every column)
@@ -72,6 +73,39 @@ void moe_scratch_free(MoeScratch* s);
 // slot k = the k-th largest; w_k = σ_k / Σ (div.full; Σ = tl.sum's tree over 16 slots, the last 6 zero: (a_i + a_i+8),
 // + 4, + 2, + 1) · 3.16.
 void moe_route(const float* logits, int ldl, const float* bias, int M, int* ids, float* w, cudaStream_t s);
+// P4804 moe_rsplit (TP2 decode): each rank computes the router logits of its 256 experts and its 384 latent columns;
+// in a GDP block both ride the mixer's bf16 all-reduce in an rx row of kRxW elements beside U's rows:
+//   [z₀ 384 | z₁ 384 | r₀ 4 × 256 | r₁ 4 × 256]   (z_p, r_p: rank p's part)
+// r_p holds rank p's 256 fp32 logits as their bits in 4 byte planes (plane b: bits 8b … 8b + 7 of logit i at b · 256 + i),
+// each byte an integer-valued bf16 (0 … 255: exact). moe_rx_pack writes this rank's parts and −0 (0x8000) in the
+// peer's places: the all-reduce's bf16(x + y) (rn of the fp32 sum) leaves x + (−0) = x in every place, so after it every
+// rank holds both parts exactly. rl fp32 [M][ldr] (this rank's 256 logits), z bf16 [M][ldz] (its 384 columns) → rx
+// [M][ldx] (ldx ≥ kRxW). moe_route_rx: moe_route on the logits read back from rx (the same fp32 bits: the same ids, w;
+// a programmatic dependent at M ≤ 64 with P380); the experts read z at rx + kRxZ (ldz = ldx).
+constexpr int kRxZ = 0, kRxR = 768, kRxW = 2816;
+void moe_rx_pack(const float* rl, int ldr, const bf16* z, int ldz, int rank, int M, bf16* rx, int ldx, cudaStream_t s);
+void moe_route_rx(const bf16* rx, int ldx, const float* bias, int M, int* ids, float* w, cudaStream_t s);
+// DSA blocks (P4940's gather carries the halves): this rank's halves into its places of RL [M][ldl] (rl [M][256]) and
+// Z [M][ldz] (zh [M][384]) — the gather's in-place pieces then send them
+void moe_rx_own(const float* rl, const bf16* zh, int rank, int M, float* RL, int ldl, bf16* Z, int ldz, cudaStream_t s);
+// P4945 moe_rcand (with P4804): each rank sends its own ten best experts instead of its 256 logits. A rank's candidate
+// record (kRcRec = 64 B a row): the logits fp32 [10] of round k's winner among its 256 experts under moe_route's order
+// (key = σ(l) + bias desc, NaN → +inf, the lower id on a tie) | their global ids u16 [10] | 4 B of 0. The global top 10
+// under that order is among the two ranks' ten each (an expert outside its rank's ten has ten experts above it there),
+// and moe_route_c* rebuilds each candidate's σ, key and slot from its logit's bits (the other 492 slots key 0, below every
+// real key — topk_blocked never takes them) → the same rounds, the same ids and w as moe_route on all 512 logits.
+// GDP blocks (the mixer's all-reduce): the rx row [z₀ 384 | z₁ 384 | c₀ 64 | c₁ 64] (kRcW bf16) — each record byte an
+// integer-valued bf16 (moe_rx_pack's rule: exact, the peer's places −0) — moe_cand_pack, then moe_route_crx.
+// DSA blocks (P4940's dsa.ux gather): the records raw — rank p's at bytes [p · 64, + 64) of a row of rec (ldrec bytes;
+// the gather's in-place piece, 64 B a row a rank) — and z as moe_rx_own: moe_cand_own, then moe_route_crec.
+// rl fp32 [M][ldr] (this rank's 256 logits), bias fp32 [512] (the whole router's), z / zh bf16 [M][ldz] (its 384 columns).
+constexpr int kRcRec = 64, kRcC = 768, kRcW = 896;
+void moe_cand_pack(const float* rl, int ldr, const float* bias, const bf16* z, int ldz, int rank, int M, bf16* rx,
+                   int ldx, cudaStream_t s);
+void moe_cand_own(const float* rl, int ldr, const float* bias, const bf16* zh, int rank, int M, uint8_t* rec,
+                  long ldrec, bf16* Z, int ldz, cudaStream_t s);
+void moe_route_crx(const bf16* rx, int ldx, const float* bias, int M, int* ids, float* w, cudaStream_t s);
+void moe_route_crec(const uint8_t* rec, long ldrec, const float* bias, int M, int* ids, float* w, cudaStream_t s);
 // z bf16 [M][ldz] (first 768) and the route → this rank's partial routed latent, part [M][ld] (first 768): bf16 (one
 // rounding of the fp32 sum — the step's form before the bf16 all-reduce) or fp32. P2980 moe_pf: M > 64 on lat_a8's
 // prefill tiles (pf::run) — same bits.
@@ -82,6 +116,20 @@ void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz
 // RMSNorm768 of the all-reduced r: v = Σ r² (fp32, fixed order) / 768, s = rsqrtf(v + 1e-5), out = bf16(bf16(r · s) · w)
 // (vLLM's rms_norm: the normalized row rounded to bf16, then the bf16 weight product rounded)
 void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, int ldo, cudaStream_t s);
+// P4816 moe_lat_mix (layer.cc moe.norm's form in its steps): the same norm (k_latent_norm's arithmetic, its own launch)
+// of r — or, r2 non-null, of the two ranks' partials r, r2 summed as the all-reduce sums them, bf16(float(r) +
+// float(r2)) per element (a DSA block: dsa.ux's gather brought both) — and, z non-null, nz elements a row at z (ldz)
+// set to −0.0 (the peer's half of the latent up in the FFN all-reduce's region: x + (−0) = x). Strides and nz
+// multiples of 8; nothing read is written (r, r2 unchanged)
+void moe_latent_norm_x(const bf16* r, int ldr, const bf16* r2, int ldr2, const bf16* w, int M, bf16* out, int ldo,
+                       bf16* z, int ldz, int nz, cudaStream_t s);
+// P4947 ar_lnorm (TP2 decode / verify, layer.cc ar.lat): the MoE FFN's all-reduce (P4670's SF rows: the shared w2's
+// partial ‖ the experts' latent partial, d's buf, ld = wl elements a row) in the pair transport's fused kernel
+// (core/comm.h Comm::ar_rows → d; one CTA a row, ld / 8 threads), the sums stored in place (all_reduce_bf16's) and
+// moe_latent_norm of the row's latent (columns lat0 … lat0 + 767 of the sums) into out [M][ldo] — k_latent_norm's
+// arithmetic on the same values: the same bits as the all-reduce then moe_latent_norm. The norm weights before
+// griddepcontrol.wait, launch_dependents right after it (P4871's form: the up's weight requests under the network wait)
+void moe_ar_latent_norm(const ArRowsDesc& d, int lat0, const bf16* w, bf16* out, int ldo, cudaStream_t s);
 // The last moe_experts call's used experts (the plan's nact) → acc[0] += their count, acc[1] += their bytes on this rank
 // (packed w1 + w2 + the scale form each matrix kept, P1200); acc device uint64 [2]. One thread, a plain launch after the
 // call, reads nothing the kernels write — the engine's expert-count probe (Engine::expert_count: step_prof --experts, the

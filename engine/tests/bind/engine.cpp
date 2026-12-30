@@ -228,7 +228,9 @@ void draft_make() {
   const EngineCfg& c = g_e->cfg();
   // (Spec's ndraft = the q rows' stride a slot: the longer drafter's when both are loaded — P3301)
   g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, g_e->max_drafts()), kVocab, g_e->stream(), c.world);
+  g_spec->agree = patch::on(patch::spec_agree);  // P816: rank 0's verify counts / drafts on every rank
   g_e->spec = g_spec.get();
+  g_spec->cert = patch::on(patch::cert_head);  // P840: the rounds' windows for the certified head (core/spec.h)
   g_tg = g_e->target();
   auto verify = g_tg.verify;
   g_tg.verify = [verify](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
@@ -309,7 +311,8 @@ std::map<std::string, double> spec_stats(bool reset) {
   std::map<std::string, double> m = {
       {"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
       {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
-      {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+      {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)},
+      {"tree_seqs", double(s.tree_seqs)}, {"side_rows", double(s.side_rows)}, {"side_kept", double(s.side_kept)}};
   // P3301: the sequence-rounds, rows and tokens by drafter, the chooser's probes (conc_prof's [pick] line)
   for (const auto& [k, v] : g_e->pick_stats(reset)) m[k] = v;
   return m;
@@ -533,10 +536,11 @@ void warm_serving() {
 }
 
 // ---- vision (model/vision.h; server/media.py feed): the tower's rows into a prompt step's [IMG] rows -----------------
-// pixels float32 [3, H, W] on the cpu (the processor's normalized CHW image) → the tower's rows (rank 0; rank 1: none)
+// pixels float32 [3, H, W] on the cpu (the processor's normalized CHW image) → the tower's rows (rank 0; P4818
+// vis_csplit: both ranks run their column halves, the output on rank 0 — model/vision.h)
 void vision_encode(torch::Tensor pix) {
   Vision* v = g_e->vision();
-  if (!v) return;  // (the rank without the tower: its rows are zeros)
+  if (!v) return;  // (a rank without a part of the tower: its rows are zeros)
   TORCH_CHECK(pix.device().is_cpu() && pix.dtype() == torch::kFloat32 && pix.dim() == 3 && pix.size(0) == 3,
               "vision: pixels float32 [3, H, W] on the cpu");
   pix = pix.contiguous();
@@ -546,12 +550,67 @@ void vision_encode(torch::Tensor pix) {
   v->encode({im});
 }
 void vision_stage(int r0, int n, int d0) {  // out() rows [r0, r0 + n) → staging rows [d0, d0 + n)
-  if (Vision* v = g_e->vision()) v->stage(r0, n, d0);
-}
-void set_input_embeds(const std::vector<int>& rows) {
   Vision* v = g_e->vision();
-  g_e->set_input_embeds(rows, v ? v->staging() : nullptr);
+  if (v && v->has_out()) v->stage(r0, n, d0);
 }
+void set_input_embeds(const std::vector<int>& rows) {  // (the rank without the tower's output: zeros in those rows)
+  Vision* v = g_e->vision();
+  g_e->set_input_embeds(rows, v && v->has_out() ? v->staging() : nullptr);
+}
+
+// tests (engine/tests/test_vis_tp2.py): the engine's tower — its form (0 none here, 1 whole, 2 column half), the last
+// encode's output rows (the rank with the output; an empty tensor on the other), the stage profile (Vision::set_prof:
+// (stage, ms) summed over the encodes while on); and a whole tower of its own on this GPU (the "ref": Weights rank 0
+// of `world` over a table, built as the engine builds rank 0's — at world 2 with P4818 off: the d0 rows read whole —
+// after the engine closed or beside it, its own stream) for the whole tower's bits and time in the same run
+int vision_split() { return g_e && g_e->vision() ? g_e->vision()->split() : 0; }
+torch::Tensor vis_rows(const Vision* v, cudaStream_t s) {
+  if (!v || !v->has_out()) return torch::empty({0, vis::kOut}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+  auto out = torch::empty({v->out_rows(), vis::kOut}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  if (out.numel()) CUDA_CHECK(cudaMemcpy(out.data_ptr(), v->out(), out.numel() * 2, cudaMemcpyDeviceToDevice));
+  return out;
+}
+torch::Tensor vision_out() { return vis_rows(g_e->vision(), g_e->stream()); }
+void vision_prof(bool on) {
+  if (Vision* v = g_e->vision()) v->set_prof(on);
+}
+std::vector<std::tuple<std::string, double>> vision_prof_ms() {
+  std::vector<std::tuple<std::string, double>> r;
+  if (Vision* v = g_e->vision())
+    for (auto& [n, ms] : v->prof()) r.push_back({n, ms});
+  return r;
+}
+std::unique_ptr<Weights> g_rw;
+std::unique_ptr<Vision> g_rv;
+cudaStream_t g_rs = nullptr;
+void vision_ref_close() {
+  g_rv.reset(), g_rw.reset();
+  if (g_rs) cudaStreamDestroy(g_rs), g_rs = nullptr;
+}
+double vision_ref_init(const std::string& model_dir, const std::string& table, int stage_rows, int world) {
+  vision_ref_close();
+  CUDA_CHECK(cudaSetDevice(0));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&g_rs, cudaStreamNonBlocking));
+  g_rw = std::make_unique<Weights>(model_dir, table, 0, world);
+  TORCH_CHECK(Vision::split_of(*g_rw) == 1, "vision_ref: no whole tower on rank 0 of ", world,
+              " (P4818 vis_csplit off for a TP2 table)");
+  Vision::Init in;
+  in.w = g_rw.get(), in.s = g_rs, in.stage_rows = stage_rows;
+  g_rv = std::make_unique<Vision>(in);
+  return double(g_rv->own_bytes()) / double(1 << 30);
+}
+void vision_ref_encode(torch::Tensor pix) {
+  TORCH_CHECK(g_rv, "vision_ref_init first");
+  TORCH_CHECK(pix.device().is_cpu() && pix.dtype() == torch::kFloat32 && pix.dim() == 3 && pix.size(0) == 3,
+              "vision: pixels float32 [3, H, W] on the cpu");
+  pix = pix.contiguous();
+  VisImage im;
+  im.chw = pix.data_ptr<float>(), im.H = int(pix.size(1)), im.W = int(pix.size(2));
+  py::gil_scoped_release nogil;
+  g_rv->encode({im});
+}
+torch::Tensor vision_ref_out() { return vis_rows(g_rv.get(), g_rs); }
 
 // ---- tests --------------------------------------------------------------------------------------------------------
 // the last step's taps as the reference's keys (a collective: both ranks call it) — per MoE block also ffn.out =
@@ -599,6 +658,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true), g_e->logit_rows_last());
   }, nogil());
   m.def("commit", [](const std::vector<int>& slots, const std::vector<int>& keep) { g_e->commit(slots, keep); }, nogil());
+  // tests (P813, engine/tests/test_tree_eng.py): a tree verify step — every row's parent (a call row index, −1 for a
+  // sequence's first row) and its depth position (pos[r] = p0 + depth), the ancestor bits from the parents — and its
+  // commit: each slot's kept path (row indices into its rows, path[0] = 0)
+  m.def("tree_verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                          const std::vector<int>& ss, const std::vector<int>& par) {
+    SpecTree tr;
+    const int M = int(ids.size());
+    tr.par = par, tr.depth.assign(size_t(M), 0), tr.anc.assign(size_t(M), 0);
+    for (size_t b = 0; b + 1 < ss.size(); b++)
+      for (int r = ss[b]; r < ss[b + 1]; r++) {
+        const int p = par.at(size_t(r));
+        tr.depth[size_t(r)] = p < 0 ? 0 : tr.depth[size_t(p)] + 1;
+        tr.anc[size_t(r)] = (p < 0 ? 0ull : tr.anc[size_t(p)]) | (1ull << (r - ss[b]));
+      }
+    return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true, &tr), g_e->logit_rows_last());
+  }, nogil());
+  m.def("tree_commit", [](const std::vector<int>& slots, const std::vector<std::vector<int>>& path) {
+    std::vector<SpecSeq> sq(slots.size());
+    std::vector<SpecSeq*> q;
+    std::vector<int> keep;
+    for (size_t i = 0; i < slots.size(); i++) sq[i].slot = slots[i], q.push_back(&sq[i]), keep.push_back(int(path[i].size()));
+    g_e->tree_commit(q, keep, path);
+  }, nogil());
   m.def("run", &run, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("temp"), py::arg("top_k"), py::arg("top_p"), py::arg("min_p"), py::arg("seed"), py::arg("ctr"),
         py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
@@ -616,6 +698,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"),
         py::arg("copies"), nogil());  // *opt* decode.copy_shared
   m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
+  // tests (engine/tests/pack_check.py): the logit rows the last step — or last_load — left for spec_begin
+  m.def("last_logits", []() { return rows_out(g_e->step_logits(), g_e->logit_rows_last()); }, nogil());
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
   m.def("spec_verified", []() { return g_spec ? g_spec->verified : std::vector<int>{}; });
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
@@ -711,6 +795,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("ckpt_share", [](int d, int id) { g_sq.erase(d), g_first.erase(d); return g_e->ckpt_share(d, id); }, nogil());
   m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
+  // *opt* server.checkpoint_resend (docs/iface.md §1.2): right after a prompt's LAST step (before spec_begin) its state
+  // at the prompt's end + the held last row (model.h last_save); last_load restores it with logit row 0 as that step
+  // left it — spec_begin(slot, …, lrow 0) next, as after the cold read's step
+  m.def("last_save", [](int s, int id) { return g_e->last_save(s, id); }, nogil());
+  m.def("last_load", [](int s, int id) {
+    const long q = g_e->last_load(s, id);
+    if (q >= 0) g_sq.erase(s), g_first.erase(s);
+    return q;
+  }, nogil());
   m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
   m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
   m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });
@@ -718,6 +811,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("vision_encode", &vision_encode);  // (releases the GIL around the tower)
   m.def("vision_stage", &vision_stage, nogil());
   m.def("set_input_embeds", &set_input_embeds, nogil());
+  m.def("vision_split", &vision_split);
+  m.def("vision_out", &vision_out);
+  m.def("vision_prof", &vision_prof, nogil());
+  m.def("vision_prof_ms", &vision_prof_ms);
+  m.def("vision_ref_init", &vision_ref_init, nogil());
+  m.def("vision_ref_encode", &vision_ref_encode);  // (releases the GIL around the tower)
+  m.def("vision_ref_out", &vision_ref_out);
+  m.def("vision_ref_close", &vision_ref_close, nogil());
   m.def("set_taps", [](const std::vector<int>& rows) { g_e->set_taps(rows); }, nogil());
   m.def("taps", &taps);
   m.def("info", [](bool full) { return g_e->plan_info(full); }, py::arg("full") = false);
@@ -753,6 +854,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // (the binding's part: torch's cached blocks — the logit rows' tensors)
   m.def("mem_reclaim", []() { return g_e->mem_reclaim([] { c10::cuda::CUDACachingAllocator::emptyCache(); }); },
         nogil());
+  // P3306 / P3307's factor at the first start (server/lrbuild.py): the draft states' dump on / off (the MTP's and the
+  // second drafter's head inputs), its rows, the factor attached on every rank or none (a collective)
+  m.def("draft_gdump", [](const std::string& prefix, int cap) { g_e->draft_gdump(prefix, cap); }, nogil());
+  m.def("draft_gdump_rows", []() { return mtp_gdump_rows(); }, nogil());
+  m.def("draft_lr", [](const std::string& dir, long tag) { return g_e->draft_lr(dir, tag); }, nogil());
   // the server's call (server/main.py): kv_pool_init(memory_free_gib, kv_pool_gib, warm) — warm: the serving shapes'
   // eager runs and graph captures first (their memory before the pool takes the room left), then the pool and the
   // post-load check

@@ -50,10 +50,16 @@ TP2 placement (plan.md §4; docs/model.md):
 - MTP: mtp_linear [3072, 6144] by input columns (d1: rank 0 the e half of [e ‖ h], rank 1 the h half — the fork's
   RowParallel input_is_parallel); its DSA, indexer, router, latent, norms rep; its experts and shared expert as the
   trunk's
-- vision tower: rank 0 only (own:0 — the vis stream's choice, vis.md: no per-layer all-reduces; rank 1 writes zero
-  rows for the images and the vocabulary-split embedding's all-reduce adds them; 3.11 GiB bf16 on rank 0)
+- vision tower (12-30 m5n-vis; was rank 0 only): every layer's linears by output rows — attention.wq / wk / wv (d0: 8
+  heads a rank), wo, feed_forward.w1 / w3 / w2 (d0) —, the layer norms, patch_conv and ln_pre rep; pre_mm_projector_norm,
+  the patch merger and the adapter rank 0 (own:0). The engine (model/vision.h) runs it by P4818 vis_csplit, read at
+  load: on — each rank computes its heads and its output columns from whole rows, row gathers put the halves together
+  (bit for bit the one-rank tower at half its FLOPs a rank; 1.52 GiB of it a rank + rank 0's 0.06); off — rank 0 reads
+  the d0 tensors whole (Weights::raw: the whole tower, 3.11 GiB bf16, as before) and rank 1 none, so the byte lines
+  below (halves) hold only with P4818 on. Either way rank 0 holds the output rows; rank 1 writes zero rows for the
+  images and the vocabulary-split embedding's all-reduce adds them
 World 1 (--world 1, cluster.world 1: one GB10): the same rules in one part — every tensor whole on the one rank (the
-vision tower's own:0 there too); the table's rows are the same as TP2's (the rules are world-free: the loader,
+vision tower's d0 / own:0 there too); the table's rows are the same as TP2's (the rules are world-free: the loader,
 core/weights.cc, cuts by the world it is given), so --world only changes the per-rank byte lines.
 The qscale linears' scale tensors follow their weight's split: [N, K/32] by rows with d0, by its K/32 columns with d1
 (every split a whole number of 32-blocks: checked)."""
@@ -172,15 +178,19 @@ def classify(name):
 
 
 def vision_rule(name):
-    """the vision tower's rule (module doc): rank 0 holds it all — every tensor of the tower checked by name"""
+    """the vision tower's rule (module doc): every layer's linears by output rows (d0), its norms, patch_conv and ln_pre
+    rep, pre_mm_projector_norm, the merger and the adapter rank 0 — every tensor of the tower checked by name"""
     m = re.fullmatch(r"vision_encoder\.transformer\.layers\.\d+\.(.+)", name)
     if m:
         q = m.group(1)
-        if re.fullmatch(r"attention\.w[qkvo]\.weight|feed_forward\.w[123]\.weight|(attention|ffn)_norm\.weight", q):
-            return "tp:own:0"
+        if re.fullmatch(r"attention\.w[qkvo]\.weight|feed_forward\.w[123]\.weight", q):
+            return "tp:d0"
+        if re.fullmatch(r"(attention|ffn)_norm\.weight", q):
+            return "tp:rep"
+    elif name in ("vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight"):
+        return "tp:rep"
     elif name in ("vision_language_adapter.w_in.weight", "vision_language_adapter.w_out.weight",
-                  "vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight", "pre_mm_projector_norm.weight",
-                  "patch_merger.merging_layer.weight"):
+                  "pre_mm_projector_norm.weight", "patch_merger.merging_layer.weight"):
         return "tp:own:0"
     raise SystemExit(f"unclassified vision tensor {name}")
 

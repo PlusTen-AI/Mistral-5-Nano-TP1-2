@@ -3,6 +3,8 @@
 // (docs/ladder.md): prefill only (one call a layer over the tower's rows, between steps, no graph); memory-bound
 // elementwise / row kernels, one warp a 2048-wide row (8 values a lane-chunk, chunks lane + 32i). Layout after DSV4.1's
 // kernels/vision/tower.cu (same skeleton, this tower's shapes and ops).
+#include <stdexcept>
+#include <string>
 #include <cmath>
 
 #include "core/log.h"
@@ -97,16 +99,19 @@ __global__ void __launch_bounds__(256) k_rms(bf16* __restrict__ r, const bf16* _
 
 // ---- rope --------------------------------------------------------------------------------------------------------
 // a CTA a row: 2048 pairs (q, k × 16 heads × 64), 8 a thread; a pair = one 32-bit word (dims 2i, 2i + 1)
+// heads: the row's heads (16; 8 a rank in the column split — q of its heads, then k, then v), ld = 3 · heads · 128
+template <int HEADS>
 __global__ void __launch_bounds__(256) k_rope(bf16* qkv, const PatchRow* __restrict__ rows,
                                               const float2* __restrict__ tab) {
+  constexpr int kPart = HEADS * kHeadDim, kLd = 3 * kPart;
   const int p = blockIdx.x, pos = rows[p].pos, ph = pos >> 16, pw = pos & 0xffff;
-  __nv_bfloat162* row = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(p) * kQkv);
+  __nv_bfloat162* row = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(p) * kLd);
 #pragma unroll
-  for (int k = 0; k < 8; k++) {
+  for (int k = 0; k < HEADS / 2; k++) {
     const int t = threadIdx.x + 256 * k;  // pair: part (q / k) · head · i
-    const int part = t >> 10, h = (t >> 6) & 15, i = t & 63;
+    const int part = t / (HEADS * 64), h = (t >> 6) % HEADS, i = t & 63;
     const float2 cs = tab[(i < 32 ? ph : pw) * kRopePairs + i];
-    __nv_bfloat162* hp = row + (part * kDim + h * kHeadDim) / 2 + i;
+    __nv_bfloat162* hp = row + (part * kPart + h * kHeadDim) / 2 + i;
     const float2 v = __bfloat1622float2(*hp);
     // c10::complex<float> operator*=: real = a * c − b * d, imag = a * d + b * c (as written; nvcc contracts as there)
     const float a = v.x, b = v.y, c = cs.x, d = cs.y;
@@ -117,17 +122,18 @@ __global__ void __launch_bounds__(256) k_rope(bf16* qkv, const PatchRow* __restr
 }
 
 // ---- swiglu ------------------------------------------------------------------------------------------------------
+template <int INTER>  // the row's gate ‖ up halves (6144; 3072 a rank in the column split)
 __global__ void k_swiglu(const bf16* __restrict__ gu, bf16* __restrict__ h, long n8) {
   const long i = blockIdx.x * long(blockDim.x) + threadIdx.x;  // chunk of 8 outputs
   if (i >= n8) return;
-  constexpr int kc = kInter / 8;
+  constexpr int kc = INTER / 8;
   const long m = i / kc, j = (i % kc) * 8;
   float g[8], u[8], o[8];
-  unpack(ld16(gu + m * kGateUp + j), g);
-  unpack(ld16(gu + m * kGateUp + kInter + j), u);
+  unpack(ld16(gu + m * 2 * INTER + j), g);
+  unpack(ld16(gu + m * 2 * INTER + INTER + j), u);
 #pragma unroll
   for (int e = 0; e < 8; e++) o[e] = __fmul_rn(bf16r(__fdiv_rn(g[e], __fadd_rn(1.f, expf(-g[e])))), u[e]);
-  st16(h + m * kInter + j, pack8(o));
+  st16(h + m * INTER + j, pack8(o));
 }
 
 // ---- merge -------------------------------------------------------------------------------------------------------
@@ -210,16 +216,21 @@ void rms(bf16* r, const bf16* a, const bf16* w, bf16* y, int P, cudaStream_t s) 
   CUDA_CHECK(cudaGetLastError());
 }
 
-void rope(bf16* qkv, int P, const PatchRow* rows, const float* tab, cudaStream_t s) {
+void rope(bf16* qkv, int P, const PatchRow* rows, const float* tab, cudaStream_t s, int heads) {
   if (P <= 0) return;
-  k_rope<<<unsigned(P), 256, 0, s>>>(qkv, rows, reinterpret_cast<const float2*>(tab));
+  const float2* t = reinterpret_cast<const float2*>(tab);
+  if (heads == kHeads) k_rope<kHeads><<<unsigned(P), 256, 0, s>>>(qkv, rows, t);
+  else if (heads == kHeads / 2) k_rope<kHeads / 2><<<unsigned(P), 256, 0, s>>>(qkv, rows, t);
+  else throw std::invalid_argument("vis::rope: heads " + std::to_string(heads));
   CUDA_CHECK(cudaGetLastError());
 }
 
-void swiglu(const bf16* gu, bf16* h, int M, cudaStream_t s) {
-  const long n8 = long(M) * kInter / 8;
+void swiglu(const bf16* gu, bf16* h, int M, cudaStream_t s, int inter) {
+  const long n8 = long(M) * inter / 8;
   if (n8 <= 0) return;
-  k_swiglu<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(gu, h, n8);
+  if (inter == kInter) k_swiglu<kInter><<<unsigned((n8 + 255) / 256), 256, 0, s>>>(gu, h, n8);
+  else if (inter == kInter / 2) k_swiglu<kInter / 2><<<unsigned((n8 + 255) / 256), 256, 0, s>>>(gu, h, n8);
+  else throw std::invalid_argument("vis::swiglu: inter " + std::to_string(inter));
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -175,6 +175,17 @@ and rounded once in the write.
   walk over its 32 candidates), seeded by the sequence's seed and position; a round accepts them by standard
   speculative sampling with those q rows (P016 block verification) — the target's distribution at every temperature,
   plain decoding's tokens when greedy (checked: the same greedy tokens with the MTP, DFlash-2 and the chooser).
+- **The draft head's shortlist** (P3306 MTP, P3307 DFlash-2's head hook; `kernels/mtp` lr_topsel / lr_rerank /
+  lr_unpack, `tools/draft_lowrank.py`): with a rank-256 factor of the 4-bit head copy beside the tensor table
+  (`draft_lr/`, or `M5N_DRAFT_LR`), a draft pass scores the vocabulary by the factor (A · bf16(B · g)), keeps the best
+  of each slice of ids and takes their logits from the copy's own rows; every other logit is −inf. The drafts are drawn
+  from those rows and the accept reads the same rows as their q, so the reply is plain decoding's; only the drafts'
+  quality and the drafting time change. The factor is derived data — a reduced-rank fit of the head to real
+  draft-head inputs (the model's own answers plus ~30 % general text). The first start takes it from the engine's cache
+  (`/work/cache/lr/<key>`), else fetches the published one (`server/model.py` LR_RELEASE, `nano-lr256/`, sha256
+  checked; `./start.sh download` puts it beside the checkpoint), else builds it itself (`server/lrbuild.py`: calibration
+  replies with the draft-head inputs dumped, then `tools/draft_lowrank.py`; progress on `./start.sh`'s output). Without
+  it nothing changes.
 - **Copy drafts** (P168, `server/copy_draft.py`): a request decoding alone whose reply repeats text of its history, or
   of the request's `prediction`, verifies the up to 15 tokens that followed it there in place of the drafter's; a wrong
   copy only costs rows.

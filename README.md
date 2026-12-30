@@ -107,7 +107,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -125,6 +125,9 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
   / four agents): code +10 % / −1 % at 8K and +21 % / +48 % at a 128K context, Korean prose +24 % / +16 %, English
   prose −3 … +10 %; one Spark at 8K: code +9 % / +16 %, Korean prose +6 % / −3 %, English prose −3 % / +2 %. Drafts
   only propose: the output is unchanged.
+- **A cheap draft head.** Both drafters score the vocabulary with a small factor of the head (136 MB) and compute
+  exact logits only for its best 2,048 tokens. The first start fetches the draft factor (seconds); without network it
+  builds it (about 5 min on two Sparks, progress shown); later starts reuse it.
 - **Built for GB10.** The fork's expert and attention kernels need datacenter GPUs; here every kernel is written for
   the Spark — MXFP4 experts on MXFP8 activations, MXFP8 linears, the gated DeltaProduct recurrence, the sparse
   attention with its top-2048 indexer.
@@ -149,6 +152,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 | :--- | ---: | ---: | ---: |
 | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) @ `734979ee` | **63.3 GB** | each node | TP2 **56 GiB a node ≈ 20M tokens** · TP1 **31 GiB ≈ 5.6M tokens** |
 | the DFlash-2 drafter: [`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) @ `9ab9d4aa` | 1.1 GB | each node | its ring: 5.6 MB a request a node (TP1 11 MB) |
+| the draft factor: [`Plus-Ten/draft-head-factors`](https://huggingface.co/Plus-Ten/draft-head-factors) `mistral-5-nano/lr256/` @ `4750e4a7` | 136 MB | each node | — |
 <!-- /CKPT -->
 
 | Precision, per part | Official (Mistral's vLLM fork, Blackwell) | Ours |
@@ -178,6 +182,9 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
   generate and how you use it is your own responsibility.
 
 ## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
 <!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the tables at the top. -->
 The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one Spark (TP1), served defaults —

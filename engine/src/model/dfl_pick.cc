@@ -84,6 +84,7 @@ void Engine::dfl_load() {
     if (c_.world > 1) pc_->all_reduce(out, size_t(B) * kHidden, false, s, false);
   };
   hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) {
+    if (mtp_ && mtp_->head_lr(h, M, out, s)) return;  // P3307: the factor's shortlist (when loaded)
     const Lin* q = mtp_ ? mtp_->head_nvfp4() : nullptr;
     lin_forward_f32(q ? *q : W_.head, h, out, M, s);
   };
@@ -111,6 +112,8 @@ dsk::Switches Engine::dsw() const {
   // model/dfl_len.h (SpecTarget::lengths) — one rule for every temperature
   w.lengths = true, w.greedy = true, w.adapt = false;
   w.conf32 = patch::on(patch::dfl_conf32);  // (P3342: a greedy call's q probabilities over the 32 candidates)
+  // P813: side candidates from the call's lattice (core/tree.h tree_side) — dfl_len's tree rows pick them (model/tree.cc)
+  w.tree = patch::on(patch::spec_tree) ? kTreeSide : 0;
   return w;
 }
 
@@ -278,6 +281,9 @@ std::vector<int> Engine::dfl_len(const std::vector<SpecSeq*>& q) const {
     if (n[m] <= 0) break;
     n[m]--, R--;
   }
+  // P813: the side and walk rows beside this spine (model/tree.cc; off: none — no round reaches tree_verify)
+  if (patch::on(patch::spec_tree) && !dall_) tree_lengths(q, n);
+  else for (SpecSeq* s : q) s->side_use.clear(), s->spine_walk = 0;
   return n;
 }
 
