@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.16 — 2026-12-31
+- common: less memory: EXL3 library loaded on first use, NCCL set up lazily (off by default), engine built uncompressed
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.15 — 2026-12-30
 - first start: the draft factor downloads again (1.2.14 looked for it in the wrong folder and built it instead, about 5 min).
 - numerics: computed as Mistral's serving code computes them — the routed experts' outputs in bf16 with FlashInfer's finalize order (P4873), the attention's 1/l as FlashMLA's fast-math build (P4874), the DeltaProduct decode gates as FlashInfer Cake's kernels (P4876) and the prefill gate as cuDNN Frost's (P4877); the prefill gate passed, golden regenerated (TP2 and TP1).
