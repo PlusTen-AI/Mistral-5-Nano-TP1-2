@@ -1,4 +1,4 @@
-<h1 align="center">Mistral 5 Nano on one or two DGX Sparks</h1>
+<p align="center"><img src="docs/banner.svg" alt="Mistral 5 Nano on one or two DGX Sparks" width="100%"></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-Mistral%205%20Nano%2095B--A7B-ffffff?style=flat-square&labelColor=000000">
@@ -48,7 +48,35 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.23** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+
+## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
+
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.17, 2026-12-31);
+     prompts sized to the exact token count; the needle line from checks/server_check.py. -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
+| :--- | ---: | ---: | ---: | ---: |
+| 1 agent writing code | **103.5** | 53 % | **70.0** | 53 % |
+| 4 at once writing code (total) | **292.5** | 56 % | **189.7** | 56 % |
+| 1 agent writing prose | 122.2 | 57 % | 71.0 | 54 % |
+| 4 at once writing prose (total) | **325.2** | 59 % | **200.5** | 56 % |
+
+| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
+| :--- | ---: | ---: | ---: | ---: |
+| 8K | 8,550 | 0.96 s | 5,269 | 1.55 s |
+| 32K | **8,860** | 3.70 s | **5,489** | 5.97 s |
+| 64K | 8,812 | 7.44 s | 5,415 | 12.10 s |
+| 128K | 8,600 | 15.24 s | 5,234 | 25.04 s |
+| 256K | 7,856 | 33.37 s | 4,907 | 53.42 s |
+
+The next turn, after the 128K read (+9,226 new tokens, 93 % reused): first token in **1.53 s** on two Sparks, **2.33 s**
+on one.
+
+A prompt near the 1M limit (998,936 tokens) is read and answered in 333 s on two Sparks (engine 1.0.0) and in 305 s
+on one (1.1.0, the later indexer work in it), with three facts placed at 10 / 50 / 90 % of it all found.
 
 ## Why this engine
 
@@ -121,34 +149,6 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
   as hard links, the sidecar downloaded (sha256 checked), the index pointing those 99 tensors at it; the original folder
   is only read. Point `paths.weights` at the new folder (each node with the checkpoint). Refusals are removed: what you
   generate and how you use it is your own responsibility.
-
-## Performance
-
-Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
-Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
-
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.17, 2026-12-31);
-     prompts sized to the exact token count; the needle line from checks/server_check.py. -->
-| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 agent writing code | **103.5** | 53 % | **70.0** | 53 % |
-| 4 at once writing code (total) | **292.5** | 56 % | **189.7** | 56 % |
-| 1 agent writing prose | 122.2 | 57 % | 71.0 | 54 % |
-| 4 at once writing prose (total) | **325.2** | 59 % | **200.5** | 56 % |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 8K | 8,550 | 0.96 s | 5,269 | 1.55 s |
-| 32K | **8,860** | 3.70 s | **5,489** | 5.97 s |
-| 64K | 8,812 | 7.44 s | 5,415 | 12.10 s |
-| 128K | 8,600 | 15.24 s | 5,234 | 25.04 s |
-| 256K | 7,856 | 33.37 s | 4,907 | 53.42 s |
-
-The next turn, after the 128K read (+9,226 new tokens, 93 % reused): first token in **1.53 s** on two Sparks, **2.33 s**
-on one.
-
-A prompt near the 1M limit (998,936 tokens) is read and answered in 333 s on two Sparks (engine 1.0.0) and in 305 s
-on one (1.1.0, the later indexer work in it), with three facts placed at 10 / 50 / 90 % of it all found.
 
 ## Requirements
 

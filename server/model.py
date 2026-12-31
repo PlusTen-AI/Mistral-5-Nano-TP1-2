@@ -89,6 +89,13 @@ CKPT_ALIGN = 64
 # longer ones are read alone
 PACK_MAX_POS = 256
 
+# MODEL: a prompt step holding image rows has at most this many rows (the scheduler cuts it at CKPT_ALIGN): such a step
+# runs without prefill lanes (engine model.cc: lanes need no image rows — nv_), so every linear takes the whole step and
+# lin_forward stops above linear.h kMaxRows 8,192 (the GDP projections, the router) — a serve.local server.chunk above
+# 8,192 with an image prompt reached it (Flash #6's case; the engine has no start-time check of the chunk). Nothing
+# changes at the default chunk 8,192. Rows keep their bits whatever step they fall in (the GDP chunk grid, P2966)
+MEDIA_STEP_ROWS = 8192
+
 # MODEL: engine binding methods (no arguments) called after eng.init, in this order, before draft_init and the KV pool
 # — through the command link on rank 0 (the other ranks replay them); e.g. host-resident tables, a second weight set.
 INIT_CALLS = ()
