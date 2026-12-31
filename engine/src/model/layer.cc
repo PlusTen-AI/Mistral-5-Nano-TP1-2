@@ -83,7 +83,7 @@ void Engine::build_program() {
   const bool solo = c_.world == 1;  // (one GPU: no collectives, the DSA of one rank — the head comment)
   b.bU = p.buf("U", b.U, H * 2), b.bY = p.buf("Y", b.Y, g_n_ * 2), b.bCORE = p.buf("CORE", b.CORE, g_core_ * 2);
   b.bQKV = p.buf("QKV", b.QKV, kQkvN * 2), b.bQN = p.buf("QN", b.QN, H * 2), b.bIQ = p.buf("IQ", b.IQ, 512 * 2);
-  b.bKW = p.buf("KW", b.KW, 132 * 2), b.bQ8 = p.buf("Q8", b.Q8, 512), b.bWQ = p.buf("WQ", b.WQ, 16);
+  b.bKW = p.buf("KW", b.KW, kKwLd * 2), b.bQ8 = p.buf("Q8", b.Q8, 512), b.bWQ = p.buf("WQ", b.WQ, 16);
   if (!solo) {
     b.bCAND = p.buf("CAND", b.CAND, kDsaLd * 8), b.bCAND2 = p.buf("CAND2", b.CAND2, 2 * kDsaLd * 8);
     b.bIDX = p.buf("IDX", b.IDX, kDsaLd * 4 + 4), b.bPART = p.buf("PART", b.PART, 4096 * 4 + 64);
@@ -105,6 +105,13 @@ void Engine::build_program() {
   b.bGDP = p.buf("gdp", nullptr, 0, true, true);
   // P4820 dsa_rsplit: a DSA layer's stage (the peer's rows of the slot a row-split step attends: model.h rs_stage_)
   b.bHSP = p.buf("HSP", nullptr, 0, true, true);
+  if (!solo) {
+    // P4882 dsa_qp: the step's packed KV rows (528 B, kDsaRow) in PART's memory — only P4882's steps use it, and those
+    // write no partials (every row in P4820's split: dsa.attn writes o)
+    b.bKVP = p.buf("KVP", b.PART, kDsaRow);
+    b.bKST = p.buf("KST", nullptr, 0, true, true);  // P4885 dsa_fk: the key stages (model.h fk_stage_)
+    if (b.OCX) b.bOCX = p.buf("OCX", b.OCX, 2 * kGdpCore * 2);  // P4887 gdp_owo: [2][768] bf16 a row
+  }
   if (b.TAP) b.bTAP = p.buf("TAP", b.TAP, long(kDflTapsW) * 2);  // (P3301: the second drafter's taps)
   // P4816 / P4817 (layer.h): names only — the moved experts' latent partial, moe.route.g's ids / w
   b.bLAT = p.buf("LAT", nullptr, 0), b.bLRT = p.buf("LRT", nullptr, 0);
@@ -480,6 +487,9 @@ void Engine::build_program() {
     return o;
   };
 
+  // P4887 gdp_owo: this call runs P4889's form (a lanes plan's call with the gate on: gdp.cx's exchange of every lane
+  // row, gdp.wo on this rank's SP rows)
+  auto owo = [this](const PCtx& c) { return prefill_ && c.lane >= 0 && patch::on(patch::gdp_owo_step); };
   // ---- GDP mixer (32 blocks): the merged projection (this rank's heads) → the core → wo (input half) → all-reduce
   auto gdp_ops = [&](std::vector<POp>& v, bool moe) {
     {
@@ -487,7 +497,12 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         if (tapping(c)) tap("mix.in", c.layer, b.A, H * 2, {H}, 0, c.s);
-        lin_forward(BW(c.layer).g.in, R0(c, b.A, H), R0(c, b.Y, g_n_), c.n, c.s);
+        // P4879 inproj_side: in an MoE block whose routed experts run beside the mixer (P4816 + P4817 steps), the in-proj
+        // in common linear's side footprint (lin_forward_side: ≤ 2 CTAs an SM, 30 KB left for an expert CTA) — the
+        // same kernel and bits
+        if (moe && lat(c) && patch::on(patch::moe_lat_side) && patch::on(patch::inproj_side))
+          lin_forward_side(BW(c.layer).g.in, R0(c, b.A, H), R0(c, b.Y, g_n_), c.n, c.s);
+        else lin_forward(BW(c.layer).g.in, R0(c, b.A, H), R0(c, b.Y, g_n_), c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].g.in, v); };
       o.pdl = pdl_lin();  // (P4805: a join here would take a cut)
@@ -538,15 +553,41 @@ void Engine::build_program() {
       v.push_back(o);
     }
     if (moe) v.push_back(moe_pack());  // (P4804 / P4805: before the all-reduce that carries it)
+    // P4887 gdp_owo (P4889's steps: a lanes plan with SP, the whole wo loaded — Mistral 5 Flash's P4861 at a bf16 wo):
+    // this rank's 12 heads of every lane row (CORE, the gated-norm output) → the row exchange (each rank the peer's 768
+    // of its own SP rows, into OCX's slot of that rank: [2][768] = the whole wo's input in head order) → gdp.wo
+    // row-owned (core/program POp::sp_own: its own rows, every head, the whole wo — its all-reduce not issued; wr.attn,
+    // an SP op, reads U's own rows): 1,536 B a row cross instead of the reduce-scatter of U (6,144 B). Every other plan:
+    // nothing (the gather never issued)
+    if (b.bOCX >= 0) {
+      POp o = op("gdp.cx", {b.bCORE}, {b.bOCX}, Rows::kHeads);
+      o.prompt_none_off = patch::gdp_owo_step, o.dec_none = true;
+      o.coll.kind = PColl::kGather, o.coll.reads = {b.bCORE}, o.coll.writes = {b.bOCX};
+      o.coll.need = patch::gdp_owo_step, o.coll.xchg = patch::gdp_owo_step;
+      o.coll.on = [] { return false; };  // (decode plans: never)
+      o.coll.pieces = [this, R0](const PCtx& c, AgPiece* pc) {
+        const long row = long(kGdpCore) * 2;
+        pc[0] = AgPiece{R0(c, b_->CORE, kGdpCore), R0(c, b_->OCX, 2 * kGdpCore), row, 2 * row, 0, row, int(row)};
+        return 1;
+      };
+      v.push_back(o);
+    }
     {
-      POp o = op("gdp.wo", {b.bCORE}, {b.bU}, Rows::kCols);
+      POp o = op("gdp.wo", b.bOCX >= 0 ? std::vector<int>{b.bCORE, b.bOCX} : std::vector<int>{b.bCORE}, {b.bU},
+                 Rows::kCols);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
+        if (owo(c)) {  // P4887: this rank's SP rows, the whole wo on both ranks' heads — U complete (one fp32 chain over
+                       // K 1,536, one rounding: the fork's TP1 form, not the two bf16-rounded halves)
+          lin_forward(BW(c.layer).g.wof, R0(c, b.OCX, 2 * kGdpCore), R0(c, b.U, H), c.n, c.s);
+          return;
+        }
         lin_forward(BW(c.layer).g.wo, R0(c, b.CORE, g_core_), R0(c, b.U, H), c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].g.wo, v); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bU;
       o.coll.on = plain_gmix;  // (P4946 / P4817: ar.mix's)
+      o.sp = true, o.sp_own = patch::gdp_owo_step;  // (P4887)
       v.push_back(o);
     }
     v.push_back(ar_mix());  // (P4946: U's all-reduce with wr.attn's step; nothing while the patch is off)
@@ -563,6 +604,24 @@ void Engine::build_program() {
       const int h = (c.n + 1) / 2;
       r0 = c.r0 + c.rank * h, n = std::max(0, std::min(h, ns - c.rank * h));
     }
+  };
+  // P4882 dsa_qp (P4883 dsa_qp_step: run_step's gate — P4882 on, every row of the step in P4820's split): this lanes
+  // call runs P4882's form (the plan's SP marks are P4883's: dsa.kvp / qn / iq / ikw / query on the SP part, dsa.attn
+  // row-owned) — Mistral 5 Flash's P4836
+  auto qp = [](const PCtx& c) { return c.lane >= 0 && patch::on(patch::dsa_qp_step); };
+  // a call on its lane's SP part only (core/program: an SP / row-owned call) → the lane's whole view (rs_rows then picks
+  // that part again: Lanes::own / part are rs_rows' halves)
+  auto lane_ctx = [this](const PCtx& c) {
+    PCtx l = c;
+    if (c.lane >= 0 && c.n < lanes_.rows(c.lane)) l.r0 = lanes_.off(c.lane), l.n = lanes_.rows(c.lane);
+    return l;
+  };
+  // P4885 dsa_fk (model.h fk_on_; Mistral 5 Flash's P1448): this lanes call selects its rank's attended rows against the
+  // key stage — the rows [ra, ra + rn) of the step (rs_rows' part of the lane; the view d_fkseq_ + lane)
+  auto fk = [this](const PCtx& c) { return fk_on_ && c.lane >= 0; };
+  auto fk_rows = [this](const PCtx& c, int& ra, int& rn) {
+    const int o = lanes_.off(c.lane), n = lanes_.rows(c.lane), h = (n + 1) / 2;
+    ra = o + c.rank * h, rn = std::max(0, std::min(h, n - c.rank * h));
   };
   // dsa.attn's partial gather of a call's rows from c.r0 + ns (P4820: past the split's rows; else ns 0)
   auto part_pieces = [this](const PCtx& c, int ns, AgPiece* pc) {
@@ -592,6 +651,19 @@ void Engine::build_program() {
       o.hoist = true;
       v.push_back(o);
     }
+    if (!solo) {  // P4885 dsa_fk: both ranks' keys of positions fk_from_ … the step's start → this layer's key stage,
+                  // once a step (the first lane), hoisted as dsa.ctx; nothing unless fk_on_ (fk_gather: model.cc)
+      POp o = op("dsa.kctx", {}, {}, Rows::kCols);
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bKEYS}, o.coll.writes = {b.bKST}, o.coll.window = 0;
+      o.coll.need = patch::dsa_fk;
+      o.coll.on = [] { return false; };
+      o.coll.custom = [this](const PCtx& c, PComm&, bool async) -> int {
+        if (!fk_on_ || c.lane < 0 || c.r0 != 0) return -1;
+        return fk_gather(W_.blocks[c.layer].di, async, c.s);
+      };
+      o.hoist = true;
+      v.push_back(o);
+    }
     {
       POp o = op("dsa.qkv", {b.bAQ, b.bAQS}, {b.bQKV}, Rows::kRep);
       o.run = [=](const PCtx& c) {
@@ -617,7 +689,9 @@ void Engine::build_program() {
     }
     {
       POp o = op("dsa.kv", {b.bQKV}, {b.bKV, b.bHSP}, Rows::kRep);
+      o.prompt_none_on = patch::dsa_qp_step;  // (P4882: dsa.kvp / dsa.kvx store the rows)
       o.run = [=](const PCtx& c) {
+        if (qp(c)) return;
         Bufs& b = *b_;
         const bf16* k = R0(c, b.QKV, kQkvN) + 4096;
         const DsaKv& kv = kv_.at(BW(c.layer).di);
@@ -628,6 +702,35 @@ void Engine::build_program() {
         if (const int ns = rs_n(c))
           dsa_kv_store(k, kQkvN, k + 256, kQkvN, d_rslot_ + c.r0, d_pos_ + c.r0, ns,
                        dsa_kv_peer(kv, rs_stage(BW(c.layer).di)), c.s);
+      };
+      v.push_back(o);
+    }
+    if (!solo) {
+      // P4882 dsa_qp: this rank's SP rows' KV rows — dsa_kv_store's writer into KVP at the step row (a view of one
+      // rank: token t at row t − the step's first position) — gathered for dsa.kvx; nothing otherwise
+      POp o = op("dsa.kvp", {b.bQKV}, {b.bKVP}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        if (!qp(c)) return;
+        Bufs& b = *b_;
+        const int n = std::min(c.n, M_ - c.r0);  // (P261's odd last lane: rank 1's scratch row past the step)
+        if (n <= 0) return;
+        const bf16* k = R0(c, b.QKV, kQkvN) + 4096;
+        DsaKv w;
+        w.kv = reinterpret_cast<uint8_t*>(b.PART) - size_t(pos_[0]) * kDsaRow, w.rank = 0, w.nrank = 1;
+        dsa_kv_store(k, kQkvN, k + 256, kQkvN, d_rslot_ + c.r0, d_pos_ + c.r0, n, w, c.s);
+      };
+      v.push_back(o);
+    }
+    if (!solo) {
+      // P4882 dsa_qp: every row's KV row (KVP, gathered) → this rank's cache (its tokens) and the stage (the peer's:
+      // P4820's split) — the bytes dsa.kv writes; nothing otherwise
+      POp o = op("dsa.kvx", {b.bKVP}, {b.bKV, b.bHSP}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        if (!qp(c)) return;
+        Bufs& b = *b_;
+        const int di = BW(c.layer).di;
+        dsa_kv_put(reinterpret_cast<const uint8_t*>(b.PART) + size_t(c.r0) * kDsaRow, d_rslot_ + c.r0, d_pos_ + c.r0,
+                   c.n, kv_.at(di), rs_n(c) ? rs_stage(di) : nullptr, c.s);
       };
       v.push_back(o);
     }
@@ -657,7 +760,7 @@ void Engine::build_program() {
       POp o = op("dsa.ikw", {b.bA}, {b.bKW}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        lin_forward(BW(c.layer).d.ikw, R0(c, b.A, H), R0(c, b.KW, 132), c.n, c.s);
+        lin_forward(BW(c.layer).d.ikw, R0(c, b.A, H), R0(c, b.KW, kKwLd), c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].d.ikw, v); };
       idx_side(o);
@@ -665,14 +768,18 @@ void Engine::build_program() {
       v.push_back(o);
     }
     {
-      POp o = op("dsa.kstore", {b.bKW}, {b.bKEYS}, Rows::kRep);
+      POp o = op("dsa.kstore", {b.bKW}, solo ? std::vector<int>{b.bKEYS} : std::vector<int>{b.bKEYS, b.bKST}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const DsaW& d = BW(c.layer).d;
-        idx_kstore(R0(c, b.KW, 132), 132, IdxNorm{d.ikn_w, d.ikn_b}, d_rslot_ + c.r0, d_pos_ + c.r0, c.n,
+        idx_kstore(R0(c, b.KW, kKwLd), kKwLd, IdxNorm{d.ikn_w, d.ikn_b}, d_rslot_ + c.r0, d_pos_ + c.r0, c.n,
                    keys_.at(BW(c.layer).di), c.s);
+        // P4885: every row's key into the stage too (one rank's view: the same writer, the same bytes)
+        if (fk(c))
+          idx_kstore(R0(c, b.KW, kKwLd), kKwLd, IdxNorm{d.ikn_w, d.ikn_b}, d_rslot_ + c.r0, d_pos_ + c.r0, c.n,
+                     fk_keys(BW(c.layer).di), c.s);
         if (tree_)  // P813: the side rows (above)
-          idx_kstore(R0(c, b.KW, 132), 132, IdxNorm{d.ikn_w, d.ikn_b}, d_tzero_, d_iota_, c.n,
+          idx_kstore(R0(c, b.KW, kKwLd), kKwLd, IdxNorm{d.ikn_w, d.ikn_b}, d_tzero_, d_iota_, c.n,
                      tree_side_keys(BW(c.layer).di), c.s);
       };
       idx_side(o);
@@ -682,7 +789,7 @@ void Engine::build_program() {
       POp o = op("dsa.query", {b.bIQ, b.bKW}, {b.bQ8, b.bWQ}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        idx_query(R0(c, b.IQ, 512), 512, R0(c, b.KW, 132) + 128, 132, c.n, R0(c, b.Q8, 512), R0(c, b.WQ, 4), c.s);
+        idx_query(R0(c, b.IQ, 512), 512, R0(c, b.KW, kKwLd) + 128, kKwLd, c.n, R0(c, b.Q8, 512), R0(c, b.WQ, 4), c.s);
       };
       idx_side(o);
       v.push_back(o);
@@ -759,18 +866,28 @@ void Engine::build_program() {
     {
       // this rank's top-2048 of its own tokens → the lists of both ranks [2][rows][2048] (rank order) | P2971: this
       // rank's sorted list and fence record → both records
-      POp o = op("dsa.sel", {b.bQ8, b.bWQ, b.bKEYS}, {b.bCAND, b.bCAND2}, Rows::kHeads);
+      POp o = op("dsa.sel", {b.bQ8, b.bWQ, b.bKEYS, b.bKST}, {b.bCAND, b.bCAND2}, Rows::kHeads);
       o.causal = true;
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const SV q = sv(c);
+        if (fk(c)) {  // P4885: this rank's attended rows, every key — the row's global top 2048 (the same rule)
+          int ra, rn;
+          fk_rows(c, ra, rn);
+          if (rn > 0)
+            idx_select(b.Q8 + size_t(ra) * 512, b.WQ + size_t(ra) * 4, d_fkseq_ + c.lane, 1, rn, q.maxpos, true,
+                       fk_keys(BW(c.layer).di), b.CAND + size_t(ra) * kDsaLd, idx_ws_, idx_ws_bytes_, c.s);
+          return;
+        }
         idx_select(R0(c, b.Q8, 512), R0(c, b.WQ, 4), tdq(q), tdb(q), c.n, q.maxpos, prefill_, keys_.at(BW(c.layer).di),
                    R0(c, b.CAND, kDsaLd), idx_ws_, idx_ws_bytes_, c.s, tree_ ? &dtree_ : nullptr);
         if (thr(c)) idx_thr_fence(R0(c, b.CAND, kDsaLd), c.n, thr_x(c), kThrRow, c.s);
       };
-      o.coll.kind = PColl::kGather, o.coll.reads = {b.bCAND, b.bCAND2}, o.coll.writes = {b.bCAND2};
+      // (a custom collective with the pieces below — the gather a kGather issues — so that a P4885 call issues
+      // nothing: kCustom is called each run, the plan unchanged)
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bCAND, b.bCAND2}, o.coll.writes = {b.bCAND2};
       // (P4940: the peer's q heads ride along — QKV is not declared: dsa.attn, its reader, is on the main chain after it)
-      o.coll.pieces = [this, thr, thr_x, wsp](const PCtx& c, AgPiece* pc) {
+      auto sel_pieces = [this, thr, thr_x, wsp](const PCtx& c, AgPiece* pc) {
         Bufs& b = *b_;
         if (thr(c)) {
           uint8_t* x = thr_x(c);
@@ -785,18 +902,24 @@ void Engine::build_program() {
         pc[1] = AgPiece{y + c.rank * kQh, y, long(kQkvN) * 2, long(kQkvN) * 2, 0, long(kQh) * 2, kQh * 2};
         return 2;
       };
+      o.coll.custom = [sel_pieces, fk](const PCtx& c, PComm& cm, bool async) -> int {
+        if (fk(c)) return -1;  // (P4885: nothing to exchange)
+        AgPiece pc[kAgMaxPieces];
+        const int np = sel_pieces(c, pc);
+        return cm.gather_rows(pc, np, c.n, c.s, async);
+      };
       v.push_back(o);
     }
     {
       // P2971: both records → this rank's window → both windows (else nothing; decode plans never issue it)
       POp o = op("dsa.win", {b.bCAND, b.bCAND2}, {b.bCAND2}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
-        if (thr(c)) idx_thr_window(R0(c, b_->CAND, kDsaLd), thr_x(c), kThrRow, c.n, c.rank, c.s);
+        if (thr(c) && !fk(c)) idx_thr_window(R0(c, b_->CAND, kDsaLd), thr_x(c), kThrRow, c.n, c.rank, c.s);
       };
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.bCAND2}, o.coll.writes = {b.bCAND2};
       o.coll.on = [] { return false; };
-      o.coll.custom = [thr, thr_x](const PCtx& c, PComm& cm, bool async) -> int {
-        if (!thr(c)) return -1;
+      o.coll.custom = [thr, thr_x, fk](const PCtx& c, PComm& cm, bool async) -> int {
+        if (!thr(c) || fk(c)) return -1;
         uint8_t* x = thr_x(c);
         const AgPiece pc{x + kThrWx, x + kThrWx2, kThrRow, kThrRow, 0, kThrWin, kThrWin};
         return cm.gather_rows(&pc, 1, c.n, c.s, async);
@@ -808,6 +931,13 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const SV q = sv(c);
+        if (fk(c)) {  // P4885: the attended rows' lists from their global top 2048 (one list a row: tokens ascending)
+          int ra, rn;
+          fk_rows(c, ra, rn);
+          if (rn > 0)  // (idx_merge(cand, 1, …)'s bytes by k_fk_list: dsa.cu)
+            dsa_fk_list(b.CAND + size_t(ra) * kDsaLd, d_fkseq_ + c.lane, rn, b.IDX + size_t(ra) * kDsaLd, b.CNT + ra, c.s);
+          return;
+        }
         if (thr(c)) {  // (P4820: the share's record too — dsa.lx exchanges it)
           idx_thr_pick(R0(c, b.CAND, kDsaLd), thr_x(c), kThrRow, q.dseq, q.B, c.n, c.rank, 2, R0(c, b.IDX, kDsaLd),
                        b.CNT + c.r0, c.s, rs_n(c) > 0);
@@ -829,8 +959,8 @@ void Engine::build_program() {
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.bCAND2}, o.coll.writes = {b.bCAND2};
       o.coll.need = patch::dsa_rsplit;
       o.coll.on = [] { return false; };
-      o.coll.custom = [this, thr, thr_x, rs_n](const PCtx& c, PComm& cm, bool async) -> int {
-        if (!rs_n(c) || !thr(c)) return -1;
+      o.coll.custom = [this, thr, thr_x, rs_n, fk](const PCtx& c, PComm& cm, bool async) -> int {
+        if (!rs_n(c) || !thr(c) || fk(c)) return -1;
         uint8_t* x = thr_x(c);
         const AgPiece pc{x + kRsSrc, x + kRsDst, kThrRow, kThrRow, 0, kRsRec, kRsRec};
         return rwp_step_ ? cm.exchange_rows(&pc, 1, c.n, c.s, async) : cm.gather_rows(&pc, 1, c.n, c.s, async);
@@ -843,7 +973,10 @@ void Engine::build_program() {
       // shares merged first); the call's other rows (positions ≥ kRsMaxPos) as before
       POp o = op("dsa.attn", {b.bQKV, b.bIDX, b.bKV, b.bCAND2, b.bHSP}, {b.bPART, b.bO, b.bIDX}, Rows::kHeads);
       o.causal = true;
-      o.run = [=](const PCtx& c) {
+      // P4882: row-owned in P4883's lanes plans (its rows are rs_rows' part: the call widened back to the lane below)
+      o.sp = true, o.sp_own = patch::dsa_qp_step, o.sp_causal = patch::dsa_qp_step;
+      o.run = [=](const PCtx& c0) {
+        const PCtx c = lane_ctx(c0);
         Bufs& b = *b_;
         const int ns = rs_n(c);
         const DsaKv& kv = kv_.at(BW(c.layer).di);
@@ -851,7 +984,7 @@ void Engine::build_program() {
           int r0, n;
           rs_rows(c, ns, r0, n);
           const SV q = sv(c);
-          if (thr(c))
+          if (thr(c) && !fk(c))  // (P4885: dsa.merge wrote the rows' lists)
             dsa_rs_merge(R0(c, b.IDX, kDsaLd), b.CNT + c.r0, thr_x(c), kThrRow, q.dseq, q.B, r0 - c.r0, n, c.rank, c.s);
           dsa_attn_rs(b.QKV + size_t(r0) * kQkvN, kQkvN, b.IDX + size_t(r0) * kDsaLd, b.CNT + r0, d_rslot_ + r0, n, kv,
                       rs_stage(BW(c.layer).di), b.O + size_t(r0) * 4096, 4096, c.s);
@@ -877,6 +1010,7 @@ void Engine::build_program() {
       POp o = op("dsa.attn.x", {}, {}, Rows::kHeads);
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.bPART}, o.coll.writes = {b.bPART2};
       o.coll.need = patch::dsa_rsplit;
+      o.prompt_none_on = patch::dsa_qp_step;  // (P4882: every row in the split — nothing to gather)
       o.coll.custom = [this, rs_n, part_pieces](const PCtx& c, PComm& cm, bool async) -> int {
         const int ns = rs_n(c);
         if (ns >= c.n) return -1;
@@ -1240,7 +1374,11 @@ void Engine::build_program() {
   static const std::pair<const char*, int> kSpOps[] = {
       {"wr.init", 0},     {"wr.attn", 0},  {"wr.ffn", 0}, {"moe.router", 0}, {"moe.route", 0},
       {"moe.down", 0},    {"moe.norm", 0}, {"moe.up", 0}, {"dsa.omerge", 0}, {"dsa.wo", 0},
-      {"dsa.qkv", patch::sp_dsa_qkv},      {"moe.pack", 0}};
+      // dsa.qkv with P4671 or P4882 (P4884 dsa_qkv_sp: its gate); P4882 (P4883): the KV rows' pack and the indexer's
+      // projections (KVP 528 B, KW 264 B, q8 ‖ wq 528 B gathered instead of the mixer read)
+      {"dsa.qkv", patch::dsa_qkv_sp},      {"moe.pack", 0},
+      {"dsa.kvp", patch::dsa_qp_step},     {"dsa.qn", patch::dsa_qp_step}, {"dsa.iq", patch::dsa_qp_step},
+      {"dsa.ikw", patch::dsa_qp_step},     {"dsa.query", patch::dsa_qp_step}};
   auto mark_sp = [](std::vector<POp>& v) {
     for (POp& o : v)
       for (const auto& [n, g] : kSpOps)

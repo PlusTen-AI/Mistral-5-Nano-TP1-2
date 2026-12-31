@@ -15,7 +15,7 @@ namespace {
 using PLUS_NS::bf16;
 namespace N = PLUS_NS;
 N::GdpW W;
-torch::Tensor w_conv, w_A, w_dt, w_norm;  // owners of W's arrays
+torch::Tensor w_conv, w_A, w_dt, w_norm, w_L;  // owners of W's arrays (w_L: A_log, P4876 / P4877's policies)
 
 struct Ptrs {  // device arrays for one call (graph-free tests: refilled per call)
   N::GdpState* st = nullptr;
@@ -108,8 +108,9 @@ void set_weights(torch::Tensor conv_w, torch::Tensor A_log, torch::Tensor dt_bia
   auto a = torch::empty_like(al);
   for (int i = 0; i < al.numel(); i++) a.data_ptr<float>()[i] = -std::exp(al.data_ptr<float>()[i]);
   w_A = a.to(conv_w.device());
+  w_L = al.to(conv_w.device());
   W.conv_w = reinterpret_cast<const bf16*>(w_conv.data_ptr());
-  W.A = w_A.data_ptr<float>(), W.dt_bias = w_dt.data_ptr<float>();
+  W.A = w_A.data_ptr<float>(), W.dt_bias = w_dt.data_ptr<float>(), W.A_log = w_L.data_ptr<float>();
   W.norm_w = reinterpret_cast<const bf16*>(w_norm.data_ptr());
 }
 
@@ -188,6 +189,19 @@ void commit(torch::Tensor blobs, torch::Tensor rec, std::vector<int> st_idx, std
   CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
+// the gate forms elementwise (kernels/gdp gdp_test_gates): x, dtb, alog [n] fp32, b [3n] fp32 → (eg [n], beta [n])
+std::vector<torch::Tensor> gates(torch::Tensor x, torch::Tensor dtb, torch::Tensor alog, torch::Tensor b, int form) {
+  const int n = int(x.numel());
+  for (auto* t : {&x, &dtb, &alog, &b})
+    TORCH_CHECK(t->is_cuda() && t->is_contiguous() && t->scalar_type() == torch::kFloat32, "gates: fp32 cuda tensors");
+  TORCH_CHECK(dtb.numel() == n && alog.numel() == n && b.numel() == 3 * n, "gates: shapes");
+  auto eg = torch::zeros_like(x), be = torch::zeros_like(x);
+  N::gdp_test_gates(x.data_ptr<float>(), dtb.data_ptr<float>(), alog.data_ptr<float>(), b.data_ptr<float>(), n, form,
+                    eg.data_ptr<float>(), be.data_ptr<float>(), at::cuda::getCurrentCUDAStream().stream());
+  CUDA_CHECK(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()));
+  return {eg, be};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -201,4 +215,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_patch", [](const std::string& n, bool on) { N::patch::set(n, on); });
   m.def("patch_on", [](const std::string& n) { return N::patch::on(n); });
   m.def("bench", &bench);
+  m.def("gates", &gates);
+  m.def("dec_forms", [] { return std::vector<std::string>{"gdp_dec_cake", "gdp_pf_safe"}; });
 }

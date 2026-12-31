@@ -25,7 +25,12 @@ DeepGEMM logits, the exact softmax).
      strides (M5N_IDX_ST), P2975 idx_pf_csel2 off / on — each rank's list = the dense path's, entry for entry
      (DSA_LC_FORMS=i,j: those LC_FORMS only; DSA_LC_RP=0: P2973's checks skipped); µs a call (median of 5, rank 0, the
      engine's 512 MiB workspace) and its synchronized stages (idx.sample / idx.t0 / idx.cands / idx.csel).
-  python3 engine/tests/test_dsa.py [--lc]     (dev container, one GPU)"""
+  RCP (--rcp: dec16 and pf8k only, then this) P4874 dsa_rcp against FlashMLA's own expressions built as the fork
+     builds them (bind/flashmla_ref_k.cu, --use_fast_math): the output scale o · __fdividef(1, l) == MqaPol's
+     o · rcp(l) bitwise on every fp32 l in [1, 2^16) (random o; the old IEEE o / l: the values that differ), the
+     rank merge's (Σ w p) · (1.0f / den) == k_merge's lse_mix<2, true> bitwise on both steps' partials; the
+     attention's partials and merged o with the patch off vs on: the elements that differ
+  python3 engine/tests/test_dsa.py [--lc | --rcp]     (dev container, one GPU)"""
 import functools
 import math
 import os
@@ -313,6 +318,8 @@ def step(name, seqs, prefill, C):
             s_ = (q3[i].double() @ rws[:, :D].T) / 16.0
             o64[i] = torch.softmax(s_, -1) @ rws[:, D:]
     ef = (fo.double() - o64).abs()
+    if RCP:
+        rcp_step(name, q, idx, cnt, sl32, kv, prefill, M)
     forms = [("fp32 partials", ours(False))]
     if name == "dec16":
         forms.append(("bf16 partials", ours(True)))
@@ -506,6 +513,66 @@ def lc():
                 f"(2 ranks) · {us:.0f} µs · stages " + " ".join(f"{w} {x * 1e3:.0f}" for w, x in parts))
 
 
+# ======================================================================================================================
+# RCP (--rcp): P4874 dsa_rcp — FlashMLA's fast-math output normalization, bit for bit
+# ======================================================================================================================
+RCP = "--rcp" in sys.argv
+_REF = []
+
+
+def flashmla_ref():
+    """bind/flashmla_ref{.cpp,_k.cu} built with the fork's FlashMLA flag (--use_fast_math) on the .cu"""
+    if not _REF:
+        from torch.utils import cpp_extension
+        b = os.path.join(ext.CACHE, "flashmla_ref")
+        os.makedirs(b, exist_ok=True)
+        src = os.path.join(ext.ROOT, "tests", "bind")
+        _REF.append(cpp_extension.load(name=f"{ext.nm.SHORT}_flashmla_ref", sources=[
+            os.path.join(src, "flashmla_ref.cpp"), os.path.join(src, "flashmla_ref_k.cu")],
+            extra_include_paths=[os.path.join(ext.ROOT, "src")], extra_cflags=["-O3", "-std=c++17"] + ext.NAMES,
+            extra_cuda_cflags=ext.FLAGS + ["--use_fast_math"], build_directory=b, with_cuda=True, verbose=False))
+    return _REF[0]
+
+
+def rcp_scale():
+    R = flashmla_ref()
+    lo, hi = torch.tensor(1.0).view(torch.int32).item(), torch.tensor(65536.0).view(torch.int32).item()
+    nd_new = nd_old = tot = 0
+    for a in range(lo, hi, 1 << 25):
+        l = torch.arange(a, min(hi, a + (1 << 25)), dtype=torch.int32, device=dev).view(torch.float32)
+        o = torch.randn(l.shape[0], device=dev) * 4
+        ref = R.scale(o, l)
+        nd_new += int((m.test_onorm(o, l, True).view(torch.int32) != ref.view(torch.int32)).sum())
+        nd_old += int((m.test_onorm(o, l, False).view(torch.int32) != ref.view(torch.int32)).sum())
+        tot += l.shape[0]
+    res("RCP output scale", nd_new == 0, f"o · rcp(l) == FlashMLA's o · __fdividef(1, l) (fast math) on every fp32 l in "
+        f"[1, 2^16) ({tot} values): {nd_new} differ · IEEE o / l differs in {nd_old} ({nd_old / tot:.4%})")
+
+
+def rcp_step(name, q, idx, cnt, sl32, kv, prefill, M):
+    R = flashmla_ref()
+    dflt = m.patch_on("dsa_rcp")
+    out = {}
+    for on in (False, True):
+        m.set_patch("dsa_rcp", on)
+        P = [m.attn(q, idx, cnt, sl32, kv[r], LOC, r, NR, prefill, False) for r in range(NR)]
+        out[on] = (P, m.merge_parts(P[0][0], P[0][1], P[1][0], P[1][1], 0, H))
+    P = out[True][0]
+    ref = R.combine(P[0][0], P[0][1], P[1][0], P[1][1])
+    same = torch.equal(out[True][1].view(torch.int16), ref.view(torch.int16))
+    m.set_patch("dsa_rcp", False)
+    old = m.merge_parts(P[0][0], P[0][1], P[1][0], P[1][1], 0, H)
+    m.set_patch("dsa_rcp", dflt)
+    nm_ = int((old.view(torch.int16) != ref.view(torch.int16)).sum())
+    res(f"RCP {name} merge", same, f"k_merge (rcp) == FlashMLA's combine scale on the partials ({ref.numel()} values: "
+        f"{int((out[True][1].view(torch.int16) != ref.view(torch.int16)).sum())} differ) · / den differs in {nm_}")
+    npart = sum(int((out[False][0][r][0] != out[True][0][r][0]).sum()) for r in range(NR))
+    no = int((out[False][1].view(torch.int16) != out[True][1].view(torch.int16)).sum())
+    n_all = out[True][1].numel()
+    print(f"[dsa] RCP {name} ({M} rows): off vs on — fp32 partials differ in {npart} of {NR * n_all} "
+          f"({npart / (NR * n_all):.4%}), merged bf16 o in {no} of {n_all} ({no / n_all:.4%})")
+
+
 def m_ws_row(max_pos):  # bytes a row of idx_ws_bytes at this position (two ranks)
     return int(m.ws_bytes(1, max_pos))
 
@@ -514,12 +581,17 @@ if "--lc" in sys.argv:
     lc()
     print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")
     sys.exit(1 if FAIL else 0)
-case_a()
+if RCP:
+    rcp_scale()
+else:
+    case_a()
 C = build()
 print(f"[dsa] context built ({time.time() - T0:.0f} s)")
-step("dec4", [(0, 131072, 0, 4)], False, C)
+if not RCP:
+    step("dec4", [(0, 131072, 0, 4)], False, C)
 step("dec16", [(0, 131072, 0, 4), (1, 70000, 4, 4), (2, 3000, 8, 4), (3, 500, 12, 4)], False, C)
 step("pf8k", [(3, 0, 0, 8192)], True, C)
-step("pf128k", [(0, 130048, 0, 1024)], True, C)
+if not RCP:
+    step("pf128k", [(0, 130048, 0, 1024)], True, C)
 print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")
 sys.exit(1 if FAIL else 0)

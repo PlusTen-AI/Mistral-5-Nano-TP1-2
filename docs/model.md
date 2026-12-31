@@ -114,7 +114,9 @@ q̂ / k̂ (l2norm kernel), bf16 M = (k̂·k̂ᵀ ⊙ decay)·β, a blockwise bf1
 (`F/gdp.py:160-210`) is for the other GPUs (Hopper, sm_12x) — not the reference. Ours (P2966 gdp_pf_chunk,
 `kernels/delta/delta_pfc.cuh`) runs Frost's rounding points on mma.sync with the chunk grid fixed at position 0; the
 reference forward follows it with `--gdp-pf frost` (`tools/ref/m5n_ref.py`). Decode / verify stay the fp32 recurrence
-above (the fork's decode, FlashInfer Cake). Spec decoding: the fork snapshots S per draft row; ours keeps the
+above (the fork's decode, FlashInfer Cake), its gates as Cake's kernels compute them: e^g = __expf(−__expf(A_log)·sp)
+with sp by lg2.approx, β = rcp.approx(1 + __expf(−b)), q̂ = q·(rsqrt·scale); the prefill's gate is Frost's in-kernel one
+(fast-math exp2 / log). Spec decoding: the fork snapshots S per draft row; ours keeps the
 library's record + commit (≈ 9× fewer bytes).
 
 State a sequence: S 24·64·128·4 B = 768 KiB a layer → 24 MiB (12 MiB a rank); conv 16,896 channels × 3 × 2 B = 99 KiB a
@@ -131,7 +133,8 @@ w_h = fp32(bf16(weights_proj·a))_h · s_q,h · 128^−½ · 4^−½      the bf
 iq, ik → e4m3 with one pow2 scale per 128 (per head for q, per token for k); keys 132 B a token (64-token blocks)
 logit(t, j) = s_k,j · Σ_h w_h · ReLU(q8_h·k8_j)      fp32, j ∈ [0, t] (own key included)
 sel = top-2048(logit) (all rows when t + 1 ≤ 2048); ties open in the fork → ours: higher score, then lower index
-o   = softmax(q·Kselᵀ / 16)·Vsel                     fp32 QK, base-2 online softmax, bf16 P × V, fp32 accumulate
+o   = softmax(q·Kselᵀ / 16)·Vsel                     fp32 QK, base-2 online softmax, bf16 P × V, fp32 accumulate;
+                                                    o · rcp.approx(l) (FlashMLA's fast-math build)
 out = MXFP8 W8A8 wo(o)
 ```
 
@@ -145,7 +148,8 @@ key_e  = σ(l_e) + bias_e,  l = gate·c (fp32)                bias for selection
 top-10 of 512 by key, descending; ties to the lower id
 w_k    = σ(l_k) / Σ_10 σ · 3.16                              fp32 (routed_scale folded into the weights)
 z      = routed_expert_down_proj · c                         3072 → 768, bf16
-r      = Σ_k w_k · E_k(z),   E(z) = w2 · act_e(w1 · z)        w1 [4096, 768], w2 [768, 4096], MXFP4 W4A8, weights after w2 in fp32
+r      = Σ_k w_k · E_k(z),   E(z) = w2 · act_e(w1 · z)        w1 [4096, 768], w2 [768, 4096], MXFP4 W4A8; E_k(z) bf16 (GEMM2's output),
+                                                             w_0·y_0 then fp32 fma in slot order (FlashInfer)
 [TP2: all-reduce r, bf16]
 routed = routed_expert_up_proj · RMSNorm₇₆₈(r)               routed_expert_norm (eps 1e-5), 768 → 3072, bf16
 act_e(x) = ReLU(16·tanh(x·fl(1/16)))²                        experts: x, h fp32, no bf16 rounding before h's MXFP8
@@ -155,7 +159,8 @@ act(x) = bf16( ReLU(16·tanh(x_f32·fl(1/16)))² )              clamped ReLU² (
 The fork's CuTe expert kernel (`clamped_relu2_limit=16`) runs FlashInfer's W4A8 FC1 epilogue (FlashInfer @ d91c6437,
 0.7.8: `fused_moe/cute_dsl/blackwell/moe_swap_ab_kernel.py` `_activate_pair`): GEMM1's output and h stay fp32 into h's
 MXFP8 quantization; tanh(a) = 2·rcp.approx(1 + exp(−2a)) − 1 with a fastmath exp (`kernel_utils.py` tanh_f32). The
-official kernel, so our default. The fork's fused finalize uses atomics (non-deterministic); ours: a fixed slot order.
+official kernel, so our default. The fork's finalize (FlashInfer 0.7.6.post1 moe_unpermute): w_0·y_0, then fp32 fma
+in slot order — ours the same.
 
 Routed output is bf16 in the fork: each rank's expert output bf16 (FlashInfer `output_dtype=bf16`), the all-reduce bf16,
 RMSNorm₇₆₈, up_proj bf16. Routed + shared (both bf16) are summed in fp32 by the wide-residual write, one rounding.

@@ -10,7 +10,9 @@
 //   conv     c = Σ_{i<4} x[t−3+i]·w[i] (x the bf16 pre-conv row, w the bf16 tap: exact fp32 products, fma chain in tap
 //            order — F/gdp_decode_prep.py:100-107), y = bf16(c / (1 + e^−c)) for q | k_u | v_u channels
 //   l2norm   q̂ = q / sqrt(Σq² + 1e-6) · 128^-½ ; k̂_u = k_u / sqrt(Σk_u² + 1e-6), each key on its own
-//   gate     e^g = exp(−exp(A_log)·softplus(d + dt_bias)) (softplus linear above 20; no lower bound in this checkpoint)
+//   gate     e^g = exp(−exp(A_log)·softplus(d + dt_bias)) (softplus linear above 20; no lower bound in this checkpoint) —
+//            P4876 (decode / verify): in FlashInfer Cake's forms (__expf, lg2.approx; β rcp.approx; q̂ · (rsqrt · 128^-½)),
+//            P4877 (P2966 prefill): in cuDNN Frost's in-kernel form (log2 domain, fastmath) — the fork's kernels
 //   β        β_u = sigmoid(b_u) fp32 (never rounded to bf16: F/gdp.py:930-936)
 //   rule     S ← e^g·S once; for u = 0, 1, 2: δ_u = β_u·(v_u − S·k̂_u), S ← S + δ_u·k̂_uᵀ; o = bf16(S·q̂) (S [64][128])
 //            — evaluated in the library's product form (kernels/delta/delta.cuh: one round of row reductions on e^g·S
@@ -99,6 +101,7 @@ struct GdpW {
   const bf16* conv_w = nullptr;   // [8448][4] q | k | v taps of this rank (q_conv1d | k_conv1d | v_conv1d slices)
   const float* A = nullptr;       // [12] −exp(A_log) (fp32 from the bf16 checkpoint value)
   const float* dt_bias = nullptr; // [12]
+  const float* A_log = nullptr;   // [12] A_log itself (fp32 from bf16): P4876 / P4877's official gate forms read it
   const bf16* norm_w = nullptr;   // [12][64] o_norm.weight slice
   int heads = kGdpH;              // the heads these hold (12: TP2; 24: world 1 — every array above at 24 heads)
 };
@@ -154,5 +157,11 @@ void gdp_verify(const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* sta
 // n[b] rows of *recs[p]. states, recs [L·B], n [B] device; n[b] ≤ 0: unchanged. heads: the states' (12 or 24).
 void gdp_commit(GdpState* const* states, GdpRec* const* recs, const int* n, int L, int B, cudaStream_t s,
                 int heads = kGdpH);
+// tests (engine/tests/test_gdp_forms.py): the gate forms elementwise on n inputs — x the decay input (form 6 … 8: the
+// sum of squares), dtb / alog per element, b [3n]: β logits | q values (forms 6 … 8) | A = −exp(A_log) (forms 0, 3);
+// form 0 / 1 / 2 today's decode / P4876's / the Cake reference (eg, beta), 3 / 4 / 5 today's prefill log2 gate /
+// P4877's / the Frost reference (eg), 6 / 7 / 8 the q̂ factor today / P4876 / Cake (eg)
+void gdp_test_gates(const float* x, const float* dtb, const float* alog, const float* b, int n, int form, float* eg,
+                    float* beta, cudaStream_t s);
 
 }  // namespace PLUS_NS

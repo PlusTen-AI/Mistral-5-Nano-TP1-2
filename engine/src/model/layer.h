@@ -64,6 +64,7 @@ struct Engine::Bufs {
   // taps only (made at the first set_taps)
   bf16* FY = nullptr;    // the FFN read's normed rows (the fork's `f`; the step needs only its MXFP8 bytes)
   bf16* GO = nullptr;    // GDP: the delta rule's output before the gated norm [768]
+  bf16* OCX = nullptr;   // P4887 gdp_owo (TP2): both ranks' gated-norm outputs of a row [2][768] (the whole wo's input)
   // program buffer ids
   int bS, bE, bA, bAQ, bAQS, bC, bFQ, bFQS, bU, bY, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO,
       bH1, bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP = -1, bTAP = -1,
@@ -71,6 +72,10 @@ struct Engine::Bufs {
   // names only, one whole each (P4816 / P4817, layer.cc): the side experts' latent partial (U's latent rows / RP) and
   // moe.route.g's ids / w (P4804's halves gathered in a P4816 step) — what the moved experts' fork and join wait on
   int bLAT = -1, bLRT = -1;
+  // P4882 dsa_qp: the step's packed KV rows [rows][528] in PART's bytes (a row-split step writes no partials); P4885
+  // dsa_fk: the key stages (model.h fk_stage_, a name)
+  int bKVP = -1, bKST = -1;
+  int bOCX = -1;  // P4887 gdp_owo
 };
 
 }  // namespace PLUS_NS

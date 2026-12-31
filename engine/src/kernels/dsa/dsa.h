@@ -60,6 +60,7 @@ constexpr int kDsaPage = 256;       // tokens a page of the position split (rank
 constexpr int kIdxHeads = 4;        // indexer heads
 constexpr int kIdxDim = 128;        // indexer head dim
 constexpr int kIdxKeyRow = 132;     // e4m3 key + fp32 scale a token
+constexpr int kKwLd = 136;  // the model's KW rows: [wk 128 ‖ weights_proj 4] + 4 zero outputs (16-B rows for P4882's gathers)
 constexpr float kDsaEps = 1e-6f;    // indexer norm eps (both LayerNorms)
 
 using DsaSeq = idxsel::Seq;  // one sequence's rows in the step: slot, pos0 (context before the step), row0, n
@@ -104,6 +105,9 @@ void dsa_qnorm(const bf16* x, long ldx, IdxNorm n, int M, bf16* y, long ldy, cud
 // the step's KV rows: k [M][ldk], v [M][ldv] bf16 (256 each) → token pos[m] of slot slot[m] (this rank's tokens)
 void dsa_kv_store(const bf16* k, long ldk, const bf16* v, long ldv, const int* slot, const int* pos, int M, DsaKv c,
                   cudaStream_t s);
+// P4882 dsa_qp: rows [M][528] (dsa_kv_store's bytes, row m = token pos[m]) → this rank's tokens into c, the peer's into
+// stage at their local index when stage (P4820's stage; null: only this rank's)
+void dsa_kv_put(const uint8_t* rows, const int* slot, const int* pos, int M, DsaKv c, uint8_t* stage, cudaStream_t s);
 // the step's index keys: ik [M][ldk] bf16 (128 raw dims: the bf16 linear's first 128 columns) → this rank's tokens
 void idx_kstore(const bf16* ik, long ldk, IdxNorm kn, const int* slot, const int* pos, int M, DsaKeys c,
                 cudaStream_t s);
@@ -150,6 +154,9 @@ struct DsaTreeSide {
 void dsa_tree_move(const DsaTreeSide& d, const int* mv, int n, cudaStream_t s);
 // cand [nrank][M][2048] (rank order) → idx [M][2048] (tokens ascending, then −1), cnt [M]
 void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M, int* idx, int* cnt, cudaStream_t s);
+// P4885 dsa_fk: cand [M][2048] — each row's list already its global top 2048 (one rank's view of every key) → idx, cnt
+// as idx_merge(cand, 1, …) writes them
+void dsa_fk_list(const DsaCand* cand, const DsaSeq* seqs, int M, int* idx, int* cnt, cudaStream_t s);
 
 // dsa_attn's output: nrank 1 — o [M][ldo] bf16 (head h at cols 256h …); nrank 2 — the partial of this rank's tokens:
 // part [M][ldp] (fp32, or bf16 when part_bf16; head h at 256h …) = o / l and lse [M][ldl] fp32 = m + log2 l (base 2;
@@ -219,10 +226,14 @@ void idx_thr_pick(const DsaCand* cand, const uint8_t* x, long ldx, const DsaSeq*
 // `stage` (the peer's local rows u at stage + u · 528: the rows before the step gathered from the peer, the step's own
 // written here by dsa_kv_store with the peer's view) — in one pass → o (bf16, nrank 1's form); no partials, no merge.
 // A prefill rule (gate --pf). The list: idx_merge's (P2971 off), else the two shares merged (dsa_rs_merge).
-constexpr int kRsMaxPos = 131072;           // rows / tokens below this (the records' uint16 local indices, the stage)
-constexpr int kRsStageRows = kRsMaxPos / 2;  // the peer's local rows a stage holds (a DSA layer)
+// P4886 dsa_rs_long (Mistral 5 Flash's P4872): the reach kRsMaxPosHi — the stages twice the rows (made with the patch
+// on: 528 MiB, else 264), the records' local indices 17 bits (rsplit.cuh HI: the header's low count gives bit 16)
+constexpr int kRsMaxPos = 131072;                // rows / tokens below this without P4886 (and P4885 dsa_fk's key stages)
+constexpr int kRsMaxPosHi = 262144;              // with P4886 (rsplit.cuh kMaxPosHi)
+constexpr int kRsStageRows = kRsMaxPos / 2;      // the peer's local rows a stage holds (a DSA layer) without P4886
+constexpr int kRsStageRowsHi = kRsMaxPosHi / 2;  // with it
 constexpr long kRsCacheRows = 1L << 30;      // a DSA layer's cache rows on this rank stay below this (the split's codes)
-constexpr int kRsRec = 16 + 2 * kDsaTop;     // a record: int count, 12 B, uint16 local index × 2048 (rsplit.cuh)
+constexpr int kRsRec = 16 + 2 * kDsaTop;     // a record: int count, int low count, 8 B, uint16 local index × 2048 (rsplit.cuh HI)
 constexpr int kRsDst = kThrLU + 16;          // both ranks' records in a CAND2 row (rank order: the exchange's slots)
 constexpr int kRsSrc = kRsDst + 2 * kRsRec;  // this rank's record (the exchange's source)
 static_assert(kRsDst % 16 == 0 && kRsRec % 16 == 0 && kRsSrc + kRsRec <= kThrRow, "the records in a CAND2 row");
@@ -242,6 +253,8 @@ void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const 
 // ---- parts (tests) ----------------------------------------------------------------------------------------------------
 // tests: the prefill attention's form — −1 by P2970 dsa_pfm, 0 k_pf (P2034 as set), 1 k_pfr
 void dsa_pf_form(int form);
+// tests (test_dsa.py --rcp): the output normalization of n values — MqaPol's o · rcp(l) (rcp: P4874) or IEEE o / l
+void dsa_test_onorm(const float* o, const float* l, int n, bool rcp, float* y, cudaStream_t s);
 // fp32 scores of rows r0 … r0 + rows − 1 at this rank's local index → L [rows][ldl] (entries ≥ the row's local count
 // unset; dense rows: none)
 void idx_score(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int r0, int rows, int max_pos,

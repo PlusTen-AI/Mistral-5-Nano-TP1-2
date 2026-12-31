@@ -22,75 +22,16 @@ code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, the same runs for every column. Engine
-     1.2.0: TP2 on one pair (C–D) and TP1 on one Spark (C), both 2026-12-25, each alone on its machines (1.1.7:
-     2026-12-25 on A–B and one Spark; 1.1.5: 2026-12-24 on C–D, its TP2 128K measured again the same day with the
-     same build — the first sample had a ~2.4 s stall mid-fill, outside the engine). A new version adds a table and
-     keeps the earlier ones. -->
-**Engine 1.2.0** (two drafters: the MTP and DFlash-2, one a round)
-
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | **95.5 tok/s** | 265.6 tok/s | 55.7 tok/s | 160.3 tok/s |
-| JSON | 84.9 tok/s | **267.5 tok/s** | **61.5 tok/s** | **164.4 tok/s** |
-| prose | 77.8 tok/s | 219.1 tok/s | 57.1 tok/s | 141.4 tok/s |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | 7,666 | 2.5 s | 5,057 | 3.8 s |
-| 32K | 7,962 | 4.8 s | **5,232** | 7.4 s |
-| 64K | **8,000** | 8.2 s | 5,210 | 12.5 s |
-| 128K | 7,667 | 17.0 s | 5,055 | 25.8 s |
-
-<details>
-<summary>Earlier: 1.1.7, 1.1.5; TP2 decode 1.0.0, TP2 prefill and TP1 1.1.0</summary>
-
-**Engine 1.1.7** (the MTP alone)
-
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | **93.8 tok/s** | **260.3 tok/s** | **59.5 tok/s** | **163.0 tok/s** |
-| JSON | 89.1 tok/s | 250.9 tok/s | 53.5 tok/s | 153.4 tok/s |
-| prose | 73.9 tok/s | 214.9 tok/s | 46.8 tok/s | 133.8 tok/s |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | 7,681 | 2.5 s | 5,136 | 3.8 s |
-| 32K | 7,802 | 4.9 s | 5,152 | 7.5 s |
-| 64K | **8,007** | 8.2 s | **5,210** | 12.5 s |
-| 128K | 7,612 | 17.1 s | 5,050 | 25.8 s |
-
-**Engine 1.1.5**
-
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | **90.0 tok/s** | **233.6 tok/s** | **50.9 tok/s** | **140.5 tok/s** |
-| JSON | 84.0 tok/s | 208.4 tok/s | 49.5 tok/s | 126.3 tok/s |
-| prose | 70.2 tok/s | 188.4 tok/s | 46.6 tok/s | 115.9 tok/s |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | 7,608 | 2.5 s | 5,100 | 3.8 s |
-| 32K | 7,929 | 4.9 s | 5,203 | 7.4 s |
-| 64K | **8,070** | 8.1 s | **5,234** | 12.5 s |
-| 128K | 7,932 | 16.4 s | 5,084 | 25.6 s |
-
-**TP2 decode 1.0.0, TP2 prefill and TP1 1.1.0**
-
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | **87.0 tok/s** | **234.9 tok/s** | **55.0 tok/s** | **136.1 tok/s** |
-| JSON | 84.3 tok/s | 214.6 tok/s | 48.9 tok/s | 123.8 tok/s |
-| prose | 73.8 tok/s | 185.6 tok/s | 43.2 tok/s | 113.8 tok/s |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | 6,921 | 2.8 s | 4,597 | 4.2 s |
-| 32K | 6,807 | 5.7 s | **4,662** | 8.3 s |
-| 64K | **7,075** | 9.2 s | 4,560 | 14.3 s |
-| 128K | 6,934 | 18.8 s | 4,521 | 28.8 s |
-
-</details>
+<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.2.14, served defaults, effort max, T 1.0, seed 1, 8K context, full
+     replies (cap 8192); TP2 on one pair, TP1 on one Spark of it (the other idle); decode and prefill each on a fresh
+     start; the cold-prompt read is the 128K row of the prefill table (130,611 tokens TP2, 130,610 TP1), the next turn
+     follows it (+10,370 new tokens, 93 % reused). -->
+| Mistral-5-Nano (served defaults · effort max) | TP2 · two Sparks | TP1 · one Spark |
+| :--- | ---: | ---: |
+| reading a cold 128K-token prompt | **7,930 tok/s** · 16.5 s | **5,285 tok/s** · 24.7 s |
+| the next turn (+10,370 new tokens), first token | **2.04 s** | **2.56 s** |
+| one agent writing code, tok/s | **110.2** | **69.2** |
+| four agents at once, total, tok/s | **285.5** | **178.1** |
 
 **1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 20M tokens (≈ 23M uncapped) · one
 Spark: 8 at once, ≈ 5.6M tokens.**
@@ -107,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -186,39 +127,27 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the tables at the top. -->
-The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one Spark (TP1), served defaults —
-answers of 2,048 tokens after an 8K-token context with effort max, then cold prompts of 16K to 128K read alone (16K:
-the median of three).
-
-| Tokens a round · drafts accepted (the MTP or DFlash-2) · 1.2.0 | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.14, 2026-12-30); the
+     prefill table from a prefill run on a fresh start; the tokens read are TP2's (TP1 reads up to 4 tokens more or fewer
+     on the same prompts); the needle line from checks/server_check.py; the 8K row
+     re-measured at exactly 8,192 tokens on the 1.2.15 tree (2026-12-30). -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
 | :--- | ---: | ---: | ---: | ---: |
-| code | 2.39 · 53 % | 2.38 · 56 % | 2.22 · 53 % | 2.34 · 56 % |
-| JSON | 2.13 · 46 % | 2.42 · 55 % | 2.44 · 52 % | 2.36 · 54 % |
-| prose | 1.91 · 42 % | 1.87 · 43 % | 2.22 · 50 % | 1.91 · 46 % |
+| 1 agent writing code | **110.2** | 53 % | **69.2** | 55 % |
+| 4 at once writing code (total) | **285.5** | 57 % | **178.1** | 55 % |
+| 1 agent writing prose | 105.8 | 53 % | 72.9 | 55 % |
+| 4 at once writing prose (total) | **312.9** | 56 % | **197.6** | 55 % |
 
-<details>
-<summary>Earlier (1.1.7, 1.1.5; TP2 decode 1.0.0, TP1 1.1.0)</summary>
-
-| Drafts accepted (MTP, 3 a round) · 1.1.7 | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
+| Prefill (a cold prompt · one request · tokens read) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
 | :--- | ---: | ---: | ---: | ---: |
-| code | 58 % | 57 % | 59 % | 59 % |
-| JSON | 54 % | 52 % | 49 % | 53 % |
-| prose | 40 % | 41 % | 40 % | 42 % |
+| 8K · 8,192 | 7,718 | 1.06 s | 5,375 | 1.52 s |
+| 32K · 46,612 | 7,991 | 5.83 s | 5,363 | 8.69 s |
+| 64K · 65,501 | **8,046** | 8.14 s | **5,378** | 12.18 s |
+| 128K · 130,611 | 7,930 | 16.47 s | 5,285 | 24.71 s |
+| 256K · 261,145 | 7,498 | 34.83 s | 4,938 | 52.89 s |
 
-| Drafts accepted (MTP, 3 a round) · 1.1.5 | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 60 % | 60 % | 54 % | 61 % |
-| JSON | 53 % | 49 % | 51 % | 51 % |
-| prose | 39 % | 42 % | 46 % | 44 % |
-
-| Drafts accepted (MTP, 3 a round) | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 58 % | 60 % | 60 % | 58 % |
-| JSON | 55 % | 52 % | 49 % | 49 % |
-| prose | 44 % | 41 % | 41 % | 42 % |
-
-</details>
+The next turn, after the 128K read (+10,370 new tokens, 93 % reused): first token in **2.04 s** on two Sparks, **2.56 s**
+on one.
 
 A prompt near the 1M limit (998,936 tokens) is read and answered in 333 s on two Sparks (engine 1.0.0) and in 305 s
 on one (1.1.0, the later indexer work in it), with three facts placed at 10 / 50 / 90 % of it all found.

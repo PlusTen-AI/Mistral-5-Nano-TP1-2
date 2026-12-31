@@ -124,6 +124,13 @@ void thr_fence(torch::Tensor cand, torch::Tensor x) {
   TORCH_CHECK(x.size(0) == cand.size(0) && x.size(1) == n::kThrRow, "x [M, kThrRow]");
   n::idx_thr_fence((const n::DsaCand*)cand.data_ptr(), int(cand.size(0)), x.data_ptr<uint8_t>(), n::kThrRow, st());
 }
+// P4874 (test_dsa.py --rcp): MqaPol's output normalization of the values o, l (fp32, one shape)
+torch::Tensor test_onorm(torch::Tensor o, torch::Tensor l, bool rcp) {
+  chk(o, torch::kFloat32), chk(l, torch::kFloat32);
+  auto y = torch::empty_like(o);
+  n::dsa_test_onorm(o.data_ptr<float>(), l.data_ptr<float>(), int(o.numel()), rcp, y.data_ptr<float>(), st());
+  return y;
+}
 void set_patch(std::string name, bool on) { PLUS_NS::patch::set(name, on); }
 bool patch_on(std::string name) { return PLUS_NS::patch::on(name); }
 void thr_window(torch::Tensor cand, torch::Tensor x, int rank) {
@@ -174,6 +181,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pf_form", &pf_form);
   m.def("thr_fence", &thr_fence);
   m.def("set_patch", &set_patch);
+  m.def("test_onorm", &test_onorm);
   m.def("patch_on", &patch_on);
   m.def("thr_window", &thr_window);
   m.def("thr_pick", &thr_pick);

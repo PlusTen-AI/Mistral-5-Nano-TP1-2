@@ -21,6 +21,8 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="/models")
+ap.add_argument("--side", action="store_true", help="P4879 inproj_side only: lin_forward_side on gdp.in's 12-bit copy == "
+                "lin_forward bitwise at M 1 … 64, then µs cold at M 1 / 4 / 16 (both forms, the call alone)")
 a = ap.parse_args()
 
 # ---- the checkpoint's tensors (safetensors header + mmap; rows / columns of rank 0) ---------------------------------
@@ -88,6 +90,22 @@ def exceptions(w):
 def best(groups, x, M, f32, it):
     return min(LM.bench(groups, x, M, f32, it) for _ in range(3)) * 1000
 
+
+if a.side:  # P4879: the side footprint is the same kernel — bits at every decode M, then its own µs (alone: no expert beside)
+    name, w, f32, pf = calls[0]
+    n, k = w.shape
+    wb, s = w.view(torch.uint8), torch.empty(0, dtype=torch.uint8)
+    hs = [LM.make(0, wb, s, k, 0, 2) for _ in range(max(1, COLD // (n * k * 2) + 1))]
+    x = xin(k)
+    bad_m = [M for M in range(1, 65) if not torch.equal(LM.run([hs[0]], x, M, False)[0].view(torch.int16),
+                                                        LM.run_side(hs[0], x, M).view(torch.int16))]
+    print(f"[lin12] P4879 {name} {n} × {k}: lin_forward_side == lin_forward at M 1 … 64: "
+          f"{'bitwise' if not bad_m else f'DIFFER at {bad_m}'}", flush=True)
+    for M in (1, 4, 16):
+        t0 = min(LM.bench([[h] for h in hs], x, M, False, 200) for _ in range(3)) * 1000
+        t1 = min(LM.bench_side(hs, x, M, 200) for _ in range(3)) * 1000
+        print(f"[lin12] P4879 {name} M {M}: µs cold, alone — lin_forward {t0:.1f}, side {t1:.1f}", flush=True)
+    sys.exit(1 if bad_m else 0)
 
 print(f"{'call':11s} {'n × k':>13s} split P098 exc%   M     bf16 µs   12-bit µs   ratio  bits")
 fail = 0

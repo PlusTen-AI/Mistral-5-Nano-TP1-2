@@ -87,6 +87,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
+  {  // P4887 gdp_owo: the whole wo in every GDP block (else its plan form never runs)
+    int ng = 0, nw = 0;
+    for (const auto& B : W_.blocks)
+      if (!B.dsa) ng++, nw += B.g.wof.w != nullptr;
+    owo_loaded_ = ng && nw == ng;
+    if (nw) qlog::info("model", "rank %d · P4887 gdp_owo: the whole gdp.wo in %d of %d GDP blocks", c_.rank, nw, ng);
+  }
   cert_stat_ = std::getenv(PLUS_ENV("CERT_STAT")) != nullptr;  // (P840 tests)
   if (const char* e = std::getenv(PLUS_ENV("CERT_TEST_WIN"))) cert_test_win_ = float(std::atof(e));
   // P3301: the second drafter beside the MTP (model/dfl_pick.cc; off by default: nothing made) — its verify rounds take
@@ -181,6 +188,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     if (W != 2 || long(c_.slots) * v.slot_rows >= kRsCacheRows || c_.max_rows > kRsMaxPos) rs_ok_ = false;
   }
   if (rs_ok_ && patch::on(patch::dsa_rsplit)) rs_alloc();  // (P4820: before the server's pool; else at its first step)
+  if (rs_ok_ && patch::on(patch::dsa_rsplit) && patch::on(patch::dsa_fk)) fk_alloc();  // (P4885: likewise)
   hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
   d_vrows_ = dmalloc<int>(c_.max_rows);  // (vision: a prompt step's given rows)
   {
@@ -282,7 +290,7 @@ Engine::~Engine() {
   gemm_ws_free(gws_sh_);
   if (msc_) moe_scratch_free(msc_);
   if (ecnt_) cudaFree(ecnt_);
-  for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
+  for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)fk_stage_, (void*)d_fkseq_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
                   (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_,
                   trec_, (void*)d_trec_tbl_, (void*)tskv_, (void*)tskeys_, (void*)d_tzero_})  // (P813's: model/tree.cc)
     if (p) cudaFree(p);
@@ -295,7 +303,7 @@ Engine::~Engine() {
                     (void*)b.PART, (void*)b.LSE, (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F,
                     (void*)b.SF, (void*)b.RL, (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP,
                     (void*)b.RN, (void*)b.RT, (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.FY, (void*)b.GO,
-                    (void*)b.TAP, (void*)b.RLT, (void*)b.ZT})
+                    (void*)b.TAP, (void*)b.RLT, (void*)b.ZT, (void*)b.OCX})
       if (p) cudaFree(p);
   }
   for (auto& [n, t] : taps_) cudaFree(t.d);
@@ -325,7 +333,8 @@ void Engine::alloc_buffers() {
   const size_t un = c_.world == 2 ? std::max(MR * H, std::min<size_t>(MR, kDecMaxRows) * (H + kRxW)) : MR * H;
   mk(b.C, MR * H), mk(b.FQ, MR * H), mk(b.FQS, MR * A), mk(b.U, un);
   mk(b.Y, MR * g_n_), mk(b.CORE, MR * g_core_);  // (TP2: kGdpN, kGdpCore)
-  mk(b.QKV, MR * (4096 + 512)), mk(b.QN, MR * H), mk(b.IQ, MR * 512), mk(b.KW, MR * 132), mk(b.Q8, MR * 512);
+  if (c_.world == 2 && patch::on(patch::gdp_owo)) mk(b.OCX, MR * 2 * kGdpCore);  // (P4887: 3 KiB a row)
+  mk(b.QKV, MR * (4096 + 512)), mk(b.QN, MR * H), mk(b.IQ, MR * 512), mk(b.KW, MR * kKwLd), mk(b.Q8, MR * 512);
   if (c_.world == 2) {
     mk(b.WQ, MR * 4), mk(b.CAND, MR * kDsaLd), mk(b.CAND2, MR * 2 * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR);
     mk(b.PART, MR * 4096), mk(b.LSE, MR * 16), mk(b.PART2, MR * 2 * 4096), mk(b.LSE2, MR * 2 * 16), mk(b.O, MR * 4096);
@@ -549,7 +558,9 @@ bool Engine::rs_alloc() {
   if (rs_stage_) return true;
   if (rs_tried_ || !rs_ok_) return false;
   rs_tried_ = true;
-  const size_t bytes = size_t(kDsaLayers) * kRsStageRows * kDsaRow;
+  // (P4886 dsa_rs_long, read here: the stages of positions to kRsMaxPosHi — 528 MiB)
+  const int srows = patch::on(patch::dsa_rs_long) ? kRsStageRowsHi : kRsStageRows;
+  const size_t bytes = size_t(kDsaLayers) * srows * kDsaRow;
   void* p = nullptr;
   if (cudaMalloc(&p, bytes) != cudaSuccess) (void)cudaGetLastError(), p = nullptr;
   const auto ok = all_ranks(*comm_, p ? 1.f : 0.f, s_);
@@ -559,9 +570,53 @@ bool Engine::rs_alloc() {
                c_.rank, bytes / double(1 << 20));
     return false;
   }
-  rs_stage_ = static_cast<uint8_t*>(p);
-  qlog::info("model", "rank %d · P4820 dsa_rsplit stages %.0f MiB", c_.rank, bytes / double(1 << 20));
+  rs_stage_ = static_cast<uint8_t*>(p), rs_stage_rows_ = srows;
+  qlog::info("model", "rank %d · P4820 dsa_rsplit stages %.0f MiB (positions below %d)", c_.rank,
+             bytes / double(1 << 20), 2 * srows);
   return true;
+}
+// ---- P4885 dsa_fk (model.h; layer.cc dsa.kctx / kstore / sel / merge) ------------------------------------------------
+// The key stages, [kDsaLayers][kRsMaxPos / 64] blocks of 8448 B (Nano 132 MiB), and the lanes' own-part views: made at
+// init with the patch on (before the server's pool), else at the first such step — on every rank or on none
+bool Engine::fk_alloc() {
+  if (fk_stage_) return true;
+  if (fk_tried_ || !rs_ok_) return false;
+  fk_tried_ = true;
+  const size_t bytes = size_t(kDsaLayers) * kFkBlocks * kFkBlockBytes;
+  void* p = nullptr;
+  void* q = nullptr;
+  if (cudaMalloc(&p, bytes) != cudaSuccess) (void)cudaGetLastError(), p = nullptr;
+  if (p && cudaMalloc(&q, kMaxLanes * sizeof(DsaSeq)) != cudaSuccess) (void)cudaGetLastError(), q = nullptr;
+  const auto ok = all_ranks(*comm_, p && q ? 1.f : 0.f, s_);
+  if (!(ok[0] > 0.f && ok[1] > 0.f)) {
+    if (p) cudaFree(p);
+    if (q) cudaFree(q);
+    qlog::warn("model", "rank %d · P4885 dsa_fk: no room for its key stages (%.0f MiB) — the threshold exchange stays",
+               c_.rank, bytes / double(1 << 20));
+    return false;
+  }
+  fk_stage_ = static_cast<uint8_t*>(p), d_fkseq_ = static_cast<DsaSeq*>(q);
+  qlog::info("model", "rank %d · P4885 dsa_fk key stages %.0f MiB", c_.rank, bytes / double(1 << 20));
+  return true;
+}
+// dsa.kctx's collective: both ranks' index keys of slot rs_slot_, 512-position page pairs from fk_from_ through the
+// step's start (local pages a … e − 1) → layer di's stage in token order: one row all-gather, a row = a local page
+// (4 blocks, 33,792 B) landing at global page 2 · lp + rank (this rank's own copied too). A pair past the step's start
+// holds this step's tokens too: dsa.kstore writes them after it (ordered: both write KST)
+int Engine::fk_gather(int di, bool async, cudaStream_t s) {
+  const int a = fk_from_ / 512, e = (rs_p0_ + 511) / 512;
+  if (e <= a) return -1;
+  const DsaKeys& k = keys_.at(di);
+  const long long w = 4LL * kFkBlockBytes;
+  const uint8_t* own = k.keys + (size_t(rs_slot_) * k.slot_blocks + size_t(a) * 4) * kFkBlockBytes;
+  uint8_t* st = fk_keys(di).keys + size_t(2 * a) * w;
+  const AgPiece pc{own, st, w, 2 * w, 0, w, int(w)};
+  if (async) return comm_->all_gather_rows_async(&pc, 1, e - a, s);
+  comm_->all_gather_rows(&pc, 1, e - a, s);
+  return -1;
+}
+int Engine::rs_lim() const {
+  return patch::on(patch::dsa_rs_long) && rs_stage_rows_ == kRsStageRowsHi ? kRsMaxPosHi : kRsMaxPos;
 }
 // dsa.ctx's collective: the peer's rows of positions [rs_from_, rs_p0_) of slot rs_slot_ (whole 512-position page
 // pairs a … e − 1) → layer di's stage at their local index — one row all-gather of 256-row pages, this rank's own slot
@@ -587,12 +642,20 @@ void Engine::run_step() {
   // P4820 dsa_rsplit: a one-sequence prompt step's rows below kRsMaxPos take the DSA row split (a prefill rule: chosen
   // by the step kind and each row's position, never by M — a row's bits whatever chunk it falls in)
   rs_on_ = false;
-  if (c_.world == 2 && prefill_ && B == 1 && pos_[0] < kRsMaxPos && patch::on(patch::dsa_rsplit) && rs_alloc()) {
+  // (P4886 dsa_rs_long: the reach kRsMaxPosHi — rs_lim)
+  if (c_.world == 2 && prefill_ && B == 1 && patch::on(patch::dsa_rsplit) && rs_alloc() && pos_[0] < rs_lim()) {
     const int sl = slot_[0];
     rs_on_ = true, rs_slot_ = sl, rs_p0_ = pos_[0];
-    rs_split_ = int(std::min<long>(M, kRsMaxPos - pos_[0]));
+    rs_split_ = int(std::min<long>(M, rs_lim() - pos_[0]));
     rs_from_ = rs_have_slot_ == sl && rs_have_gen_ == kv_gen_[sl] ? int(std::min<long>(rs_have_, pos_[0])) : 0;
     rs_have_slot_ = -1;  // (the stages as this step leaves them: set after it)
+  }
+  // P4882 dsa_qp: its plan form only in a step whose rows are all in the row split (a row past it attends by the
+  // position split: every row on both ranks) — the gates the plans read (keyed by the patch state), set every step
+  {
+    const bool qp = patch::on(patch::dsa_qp) && rs_on_ && rs_split_ == M;
+    patch::set(patch::dsa_qp_step, qp);
+    patch::set(patch::dsa_qkv_sp, qp || patch::on(patch::sp_dsa_qkv));
   }
   // the scheduling: decode path (graph parts, prefetch), prefill lanes, else the eager table
   enum { kEager, kDec, kLanes } mode = kEager;
@@ -609,7 +672,10 @@ void Engine::run_step() {
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (prefill_ && B == 1 && M >= 1024 && !nv_ && patch::on(patch::pf_lanes)) {
       const char* e = std::getenv(PLUS_ENV("PF_LANES"));
-      const int want = std::clamp(e && *e ? std::atoi(e) : 4, 2, kMaxLanes);
+      // P4878 pf_lanes_2k (Mistral 5 Flash's P4822): a prompt step of more than 4 lanes of 2,048 rows in lanes of
+      // 2,048 (a 12,288-row chunk: 6, as an 8,192-row step's 4) — 4 otherwise; M5N_PF_LANES (dev) over both
+      const int dflt = patch::on(patch::pf_lanes_2k) ? std::max(4, M / 2048) : 4;
+      const int want = std::clamp(e && *e ? std::atoi(e) : dflt, 2, kMaxLanes);
       lanes_.plan(M, want, 128);
       // P261 with an odd M: the last lane's rows are odd — Lanes::odd_last, rank 1's SP part running one scratch row
       // past the step (row M < max_rows of every activation buffer: computed from whatever is there, never read; the
@@ -634,6 +700,26 @@ void Engine::run_step() {
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
+  // P4887 gdp_owo: its plan form (gdp.cx's exchange, gdp.wo row-owned) only in a lanes plan with SP and the whole wo
+  // loaded — the gate the plans read (keyed by the patch state), set every step
+  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && rwp_step_ && owo_loaded_ && b_->OCX);
+  // P4885 dsa_fk: a P4882 step run in lanes with SP (its rows the lanes' parts) — the stage from fk_from_ (its key
+  // stages hold positions below kRsMaxPos: a P4886 step reaching past them takes the threshold exchange — the same list)
+  fk_on_ = false;
+  if (patch::on(patch::dsa_qp_step) && patch::on(patch::dsa_fk) && mode == kLanes && rwp_step_ &&
+      long(pos_[0]) + M <= kRsMaxPos && fk_alloc()) {
+    const int sl = slot_[0];
+    fk_on_ = true;
+    fk_from_ = fk_have_slot_ == sl && fk_have_gen_ == kv_gen_[sl] ? int(std::min<long>(fk_have_, pos_[0])) : 0;
+    fk_have_slot_ = -1;  // (the stages as this step leaves them: set after it)
+    fkseq_.clear();
+    for (int k = 0; k < lanes_.n(); k++) {  // (rs_rows' part of lane k: its first ⌈rows / 2⌉ on rank 0, the rest on 1)
+      const int o = lanes_.off(k), n = lanes_.rows(k), h = (n + 1) / 2;
+      const int ra = o + c_.rank * h, rn = std::max(0, std::min(h, n - c_.rank * h));
+      fkseq_.push_back(DsaSeq{sl, pos_[rn > 0 ? ra : o], 0, rn});
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_fkseq_, fkseq_.data(), fkseq_.size() * sizeof(DsaSeq), cudaMemcpyHostToDevice, s_));
+  }
   // P4940 / P4804 / P4805 (layer.cc): the TP2 decode layout of a decode-kind step (no taps: a tapped step reads every
   // column on its rank), and the side stream of the decode plan's routing path (the op's own gate places it)
   {
@@ -726,6 +812,7 @@ void Engine::run_step() {
     prog_.exec(P);
   }
   if (rs_on_) rs_have_slot_ = rs_slot_, rs_have_gen_ = kv_gen_[rs_slot_], rs_have_ = rs_p0_ + rs_split_;
+  if (fk_on_) fk_have_slot_ = rs_slot_, fk_have_gen_ = kv_gen_[rs_slot_], fk_have_ = rs_p0_ + M;
   const auto c = prog_.count(P);
   char b[256];
   std::snprintf(b, sizeof b, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,

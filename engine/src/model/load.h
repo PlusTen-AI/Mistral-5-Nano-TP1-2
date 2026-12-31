@@ -50,6 +50,9 @@ struct Conn {
 struct GdpLin {
   Lin in;                 // merged input projection [9264][3072] (gdp.h: q | k | v | z | decay | β columns)
   Lin wo;                 // [3072][768]: the rank's input columns (a partial)
+  // P4887 gdp_owo (loaded while the patch is on at load, TP2): the whole wo [3072][1536] (both ranks' input halves, bf16,
+  // prompt calls only — its own copy, +4.7 MB a layer, 151 MB a rank)
+  Lin wof;
   GdpW core;              // kernels/gdp's block (conv taps, A, dt_bias, o_norm)
 };
 struct DsaW {

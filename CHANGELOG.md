@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.15 — 2026-12-30
+- first start: the draft factor downloads again (1.2.14 looked for it in the wrong folder and built it instead, about 5 min).
+- numerics: computed as Mistral's serving code computes them — the routed experts' outputs in bf16 with FlashInfer's finalize order (P4873), the attention's 1/l as FlashMLA's fast-math build (P4874), the DeltaProduct decode gates as FlashInfer Cake's kernels (P4876) and the prefill gate as cuDNN Frost's (P4877); the prefill gate passed, golden regenerated (TP2 and TP1).
+- prompts: query-parallel sparse attention with every index key on both ranks (P4882, P4885: −70 ms an 8,192-token chunk at position 0, −56 at 122,880) and each rank's own rows through the whole DeltaProduct output (P4887: −21 / −20 ms): about −8 % a chunk.
+- common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
+- common: `serve.local.toml` `[patches]` now reach the engine (they were read but not passed on; `XX_PATCHES` was the only way).
+- common: `bench_lite` sizes each prompt to the exact token count (an "8K" prompt was about 10.6K before).
+
 ## 1.2.14 — 2026-12-30
 - decode: routed experts beside the mixer (P4816/P4817), draft-head factor (P3306/P3307: drafting TP2 3.01 → 2.36 ms a round), certified INT8 screen of the verify head (P840: TP1, TP2 at ≥ 9 rows; draws bitwise); bitwise.
 - prompts: fused prefill experts (P2913): an 8K chunk 928.8 → 915.2 ms; vision tower split across both ranks (P4818): a 1540² image 1,095 → 821 ms, bitwise.

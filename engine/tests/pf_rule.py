@@ -16,7 +16,9 @@ import json
 import os
 import re
 
-PF_RULE = ("gdp_pf_chunk", "dsa_rsplit")  # (P4820: the DSA prompt rows in one pass over the whole list)
+PF_RULE = ("gdp_pf_chunk", "dsa_rsplit",  # (P4820: the DSA prompt rows in one pass over the whole list)
+           "gdp_pf_safe", "dsa_rs_long", "gdp_owo")  # (12-31 nano-port: P4877 Frost's gate, P4886 the split to 262,144,
+# P4887 the owner-wo's one chain — the reference is not changed by them: the off arm is their floor)
 REF_CHANGE = ("gdp_pf_chunk",)  # P2966: the reference made with m5n_ref.py --gdp-pf frost
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFS = os.path.join(HERE, "..", "src", "model", "patches.def")

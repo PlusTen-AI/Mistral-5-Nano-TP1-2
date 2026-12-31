@@ -23,6 +23,12 @@ scales too; each row of an M-row call against the same row called alone, M 1; wo
 own uploads P1200 / P1200 + P2728 and scratch): part fp32 / bf16 bitwise the base's (and at M > 64 the scratch's h / y), then
 µs a call (rank 0, CUDA events, median of --reps timed calls after 2 warm ones, a 64 MiB write before each call so the
 experts' weights come from DRAM as in a step), and the layer's scale spans (rows > 3: P1200 keeps the byte form).
+--ybf (instead of the checks above): P4873 moe_y_bf16, the official y dtype and finalize — with it off, a y-writing path's
+fp32 y (moe_view; decode run_k M ≤ 64, the P2980 tiles above) is the down's d; a host reference of FlashInfer 0.7.6.post1's
+deterministic finalize on bf16(d) (slot 0 an fp32 multiply, then fp32 fma in slot order; bf16 out: one rounding); with it
+on, every path's part fp32 / bf16 == the reference bitwise — decode M 1 … 64 (P2728 + P1200, the served uploads), prompt
+calls 96 / 2,048 / 8,192 rows by P2913 (served), P2981 + P2980 and P2980 alone; both TP2 ranks; and batch invariance
+(every M's rows == the 8,192 call's first rows).
 Exit 1 on any failure."""
 import argparse
 import collections
@@ -43,6 +49,7 @@ ap.add_argument("--model", default="/models")
 ap.add_argument("--layer", default="layers.5.")
 ap.add_argument("--rows", default="")
 ap.add_argument("--ab", action="store_true", help="P2980 / P1200 against the base: bits + µs")
+ap.add_argument("--ybf", action="store_true", help="P4873 moe_y_bf16's bit checks (docstring)")
 ap.add_argument("--reps", type=int, default=0, help="--ab: timed calls (default 50 for M ≤ 64, 15 above)")
 ap.add_argument("--w2diag", action="store_true", help="--ab, P2728 diagnosis only: a sector-read probe (32-B units at "
                 "patterns, L2 fetch granularity limits), then rank 0 P1200 vs P2728 + P1200 at --rows: µs a call, µs by kernel, "
@@ -110,6 +117,96 @@ def rank_slices(r):  # TP2: w1 rows / w2 columns of hidden [2048 r, 2048 r + 204
 
 
 R = [rank_slices(r) for r in range(2)]
+
+
+def rn32(x, e):
+    """fl32 of the exact value x + e (x fp64, e its exact remainder): x's fp32 rounding, unless x lies on a midpoint of
+    two fp32 neighbours and e ≠ 0 — then the side e points to"""
+    r = x.float()
+    rd = r.double()
+    inf = torch.full_like(r, float("inf"))
+    o = torch.where(rd > x, torch.nextafter(r, -inf), torch.nextafter(r, inf)).double()
+    tie = (x == (rd + o) * 0.5) & (e != 0)
+    return torch.where(tie, torch.where(e > 0, torch.maximum(rd, o), torch.minimum(rd, o)).float(), r)
+
+
+def fma32(a_, b_, c_):
+    """__fmaf_rn(a, b, c) on the host: a·b exact in fp64 (fp32 × bf16), then the exact sum by TwoSum"""
+    p_ = a_.double() * b_.double()
+    c_ = c_.double()
+    s_ = p_ + c_
+    bb = s_ - p_
+    e_ = (p_ - (s_ - bb)) + (c_ - bb)
+    return rn32(s_, e_)
+
+
+def official(y32, pidx, w):
+    """FlashInfer 0.7.6.post1 blackwell/moe_finalize.py moe_unpermute on y = bf16(d) (y32 [P][768] by pair, pidx [M·10]
+    row · 10 + slot → pair): slot 0 mul.rn.f32, later slots fma.rn.f32 in slot order → the fp32 sum"""
+    M = w.shape[0]
+    yb = y32[pidx.long()].view(M, 10, 768).bfloat16().float()
+    acc = None
+    for k in range(10):
+        wk = w[:, k:k + 1].expand(-1, 768)
+        acc = (wk.double() * yb[:, k].double()).float() if k == 0 else fma32(wk, yb[:, k], acc)
+    return acc
+
+
+if a.ybf:
+    gen = torch.Generator(device=dev).manual_seed(7)
+    dflt = {k: m.patch_on(k) for k in ("moe_y_bf16", "moe_pf", "moe_pf_dn", "moe_pf_fu", "moe_scale4", "moe_w2_skip")}
+    HS = []
+    for r in range(2):  # the served uploads: P1200 compact scales + P2728 w2 per neuron
+        m.patch_set("moe_scale4", True), m.patch_set("moe_w2_skip", True)
+        h = m.experts_new()
+        for e in range(512):
+            m.expert_put(h, e, *(x[e] for x in R[r]))
+        m.experts_finish(h)
+        HS.append(h)
+    MX = 8192
+    sc = m.scratch_new(MX)
+    c = (torch.randn(MX, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
+    lg = (c.float() @ gate.float().t()).contiguous()
+    z8 = (c.float() @ down.float().t()).bfloat16().contiguous()
+    i8, w8 = m.route(lg, bias)
+
+    def sw(pf, dn, fu, ybf):
+        m.patch_set("moe_pf", pf), m.patch_set("moe_pf_dn", dn), m.patch_set("moe_pf_fu", fu)
+        m.patch_set("moe_y_bf16", ybf)
+
+    for r in range(2):
+        full = {}
+        for M in (1, 2, 3, 4, 8, 16, 33, 64, 96, 2048, 8192):
+            z, ids, w = z8[:M].contiguous(), i8[:M].contiguous(), w8[:M].contiguous()
+            sw(M > 64, False, False, False)  # a y-writing path, off: y = d (fp32)
+            m.experts(HS[r], sc, z, ids, w, True)
+            v = m.view(sc, M)
+            ref = official(v[4], v[9], w)
+            arms = [("decode run_k", (False, False, False))] if M <= 64 else [
+                ("P2913 (served)", (True, True, True)), ("P2981 + P2980", (True, True, False)), ("P2980", (True, False, False))]
+            for nm_, (pf, dn, fu) in arms:
+                sw(pf, dn, fu, True)
+                o32 = m.experts(HS[r], sc, z, ids, w, True)
+                o16 = m.experts(HS[r], sc, z, ids, w, False)
+                n32 = int((o32.view(torch.int32) != ref.view(torch.int32)).sum())
+                n16 = int((o16.view(torch.int16) != ref.bfloat16().view(torch.int16)).sum())
+                say(f"ybf rank {r} M {M} {nm_}", n32 == 0 and n16 == 0,
+                    f"part fp32 == the official finalize on bf16(y): {n32} differ, bf16 == bf16(that): {n16} differ")
+                if nm_ != "P2980" and (M <= 64 or nm_.startswith("P2913")):
+                    full[M] = o16
+            sw(M > 64, False, False, False)
+            old = m.experts(HS[r], sc, z, ids, w, True)
+            print(f"[moe] ybf rank {r} M {M}: the old form (fp32 y, fma from +0) differs from the official in "
+                  f"{int((old.view(torch.int32) != ref.view(torch.int32)).sum())} of {ref.numel()}", flush=True)
+        inv = [M for M, o in full.items() if not torch.equal(o.view(torch.int16), full[8192][:M].view(torch.int16))]
+        say(f"ybf rank {r} batch invariance", not inv, f"every M's rows == the 8,192 call's first rows (differ: {inv})")
+    for k, v_ in dflt.items():
+        m.patch_set(k, v_)
+    m.scratch_free(sc)
+    for h in HS:
+        m.experts_free(h)
+    print(f"[moe] {'PASS' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+    sys.exit(1 if bad else 0)
 if a.ab:
     RW = (W1, S1, W2, S2)  # world 1: the whole hidden (P2728's arms)
     del W1, S1, W2, S2

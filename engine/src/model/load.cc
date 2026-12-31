@@ -9,6 +9,7 @@
 
 #include "core/log.h"
 #include "core/names.h"
+#include "kernels/dsa/dsa.h"
 #include "kernels/w2k/w2k.h"
 #include "model/patches.h"
 #include "model/rows.h"
@@ -110,6 +111,33 @@ struct Loader {
     }
     return L;
   }
+  // lin's form with `pad` zero output rows after the tensors' (an output row a 16-B multiple for the row gathers, e.g.
+  // P4882's KW: 132 → 136); the same 64-row tiles while npad stays (132 and 136 → 192), so the real columns' bits are
+  // lin's
+  Lin lin_pad(const std::vector<std::string>& names, int pad, bool dec, bool pf12) {
+    for (auto& n : names) want_dt(n, "BF16");
+    const int mode = !(dec && patch::on(patch::lin12_load)) ? kPack12None
+                     : pf12 && patch::on(patch::lin12_prefill) ? kPack12Only : kPack12Both;
+    std::vector<uint8_t> wb;
+    int n = 0, k = -1;
+    for (const auto& name : names) {
+      std::vector<int64_t> sh;
+      auto b = W.slice(name, &sh);
+      if (sh.size() != 2 || (k >= 0 && sh[1] != k)) qlog::fail("load", "%s: shape", name.c_str());
+      k = int(sh[1]), n += int(sh[0]);
+      wb.insert(wb.end(), b.begin(), b.end());
+    }
+    wb.resize(wb.size() + size_t(pad) * k * 2, 0);
+    Lin L = lin_make(WMat::BF16, n + pad, k, wb.data(), nullptr, 0, mode);
+    L.dec12 = mode == kPack12Both && !pf12;
+    if (L.w) bytes += size_t(L.npad) * L.k * 2;
+    if (L.pk) {
+      const size_t b = size_t(L.npad / 16) * (L.k / 32) * 768 + L.npad + (size_t(L.npad / 16) + 1) * 4 + size_t(L.pk_nx) * 4;
+      bytes += b, b12 += b, n12 += size_t(L.n) * L.k, nx += L.pk_nx;
+      if (L.w) bbf += size_t(L.npad) * L.k * 2;
+    }
+    return L;
+  }
   // MXFP8 W8A8 from BF16 + qscale_weight: kernels/gemm gemm_upload sees the F32 qscale beside each weight (the official
   // load's rounding, gemm_mx8_from_bf16), this rank's slices concatenated along n
   GemmLin mx8(const std::vector<std::string>& prefixes) {
@@ -168,8 +196,9 @@ struct Loader {
     d.wo = mx8({a + "wo"});
     const std::string i = a + "indexer.";
     d.iq = mx8({i + "wq_b"});
-    d.ikw = lin({i + "wk.weight", i + "weights_proj.weight"}, true, PF12_IKW);
-    if (d.qkv.n != 4608 || d.wo.n != kH || d.wo.k != 4096 || d.iq.n != 512 || d.ikw.n != 132)
+    // (KW rows of kKwLd = 136: 4 zero outputs past [wk ‖ weights_proj]'s 132 — P4882 gathers KW, 16-B rows)
+    d.ikw = lin_pad({i + "wk.weight", i + "weights_proj.weight"}, kKwLd - 132, true, PF12_IKW);
+    if (d.qkv.n != 4608 || d.wo.n != kH || d.wo.k != 4096 || d.iq.n != 512 || d.ikw.n != kKwLd)
       qlog::fail("load", "%s: DSA shapes qkv %d, wo %d×%d, wq_b %d, [wk ‖ weights_proj] %d", a.c_str(), d.qkv.n, d.wo.n,
                  d.wo.k, d.iq.n, d.ikw.n);
     if (W.world() == 2) {  // P4940 (load.h DsaW): views, whatever the patch state
@@ -188,6 +217,14 @@ struct Loader {
     g.in = lin({a + "wq.weight", a + "wk.weight", a + "wv.weight", a + "wo_gate.weight", a + "w_decay.weight",
                 a + "w_beta.weight"}, true, PF12_GDP_IN);
     g.wo = lin({a + "wo.weight"}, true, PF12_GDP_WO);
+    if (patch::on(patch::gdp_owo) && W.world() == 2) {  // P4887: the whole wo (the checkpoint's bytes, no split)
+      const auto raw = W.raw(a + "wo.weight");
+      const size_t want = size_t(kH) * 2 * kGdpCore * 2;
+      if (W.info(a + "wo.weight").dtype != "BF16" || raw.size() != want)
+        qlog::fail("load", "%swo.weight: %zu bytes (want the whole bf16 %zu)", a.c_str(), raw.size(), want);
+      g.wof = lin_make(WMat::BF16, kH, 2 * kGdpCore, raw.data(), nullptr, 0, kPack12None);
+      bytes += size_t(g.wof.npad) * g.wof.k * 2;
+    }
     const GdpShape gs = gdp_shape(heads);  // (TP2: kGdpN, kGdpCore, kGdpQKV)
     if (g.in.n != gs.n || g.in.k != kH || g.wo.n != kH || g.wo.k != gs.core)
       qlog::fail("load", "%s: GDP shapes in %d×%d, wo %d×%d", a.c_str(), g.in.n, g.in.k, g.wo.n, g.wo.k);
@@ -323,7 +360,7 @@ void free_model(ModelW& M) {
       if (c->d) cudaFree(c->d), c->d = nullptr;
     for (bf16* p : {B.attn_norm, B.ffn_norm})
       if (p) cudaFree(p);
-    lin_free(B.g.in), lin_free(B.g.wo);
+    lin_free(B.g.in), lin_free(B.g.wo), lin_free(B.g.wof);
     if (B.g.core.conv_w) cudaFree(const_cast<bf16*>(B.g.core.conv_w));  // (gdp_upload's one block)
     free_dsa(B.d);
     w2k_free(B.f.w2);

@@ -582,6 +582,17 @@ void run_shape(const expert::lata8::Experts<SS>& d, const expert::lata8::Scratch
   else
     expert::lata8::run<SS, Act>(d, c, sc->zq, sc->zs, ids, w, M, part, ld, s);
 }
+// P4873 moe_y_bf16: the official y and finalize (lat_a8.cuh Ybf: FlashInfer 0.7.6.post1's bf16 GEMM2 output, the
+// deterministic moe_unpermute — slot 0 multiplied, fma in slot order) at every M; off: fp32 y, the fma chain from +0
+template <class SS, class OutT>
+void ybf_shape(const expert::lata8::Experts<SS>& d, const expert::lata8::Scratch<SS>& c,
+               const expert::lata8::pf::Scratch<SS>& ps, const expert::lata8::pf::DnScratch<SS>& ds,
+               const expert::lata8::KScratch<SS>& ks, const expert::lata8::fu::Scratch<SS>& fs, const MoeScratch* sc,
+               const int* ids, const float* w, int M, OutT* part, int ld, cudaStream_t s) {
+  if (patch::on(patch::moe_y_bf16))
+    run_shape<SS>(d, c, ps, ds, ks, fs, sc, ids, w, M, reinterpret_cast<expert::lata8::Ybf<OutT>*>(part), ld, s);
+  else run_shape<SS>(d, c, ps, ds, ks, fs, sc, ids, w, M, part, ld, s);
+}
 template <class OutT>
 void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w, int M,
              OutT* part, int ld, cudaStream_t s) {
@@ -589,9 +600,9 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   if (E->hidden != sc->hidden) qlog::fail("moe", "experts of hidden %d, scratch of %d", E->hidden, sc->hidden);
   moe_act_rows(sc, z, ldz, M, s);
   if (E->hidden == kMoeHidden)
-    run_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc->ds1, sc->ks1, sc->fs1, sc, ids, w, M, part, ld, s);
+    ybf_shape<S1>(whole_t(E->d), sc->sc1, sc->ps1, sc->ds1, sc->ks1, sc->fs1, sc, ids, w, M, part, ld, s);
   else
-    run_shape<S>(E->d, sc->sc, sc->ps, sc->ds, sc->ks, sc->fs, sc, ids, w, M, part, ld, s);
+    ybf_shape<S>(E->d, sc->sc, sc->ps, sc->ds, sc->ks, sc->fs, sc, ids, w, M, part, ld, s);
   CUDA_CHECK(cudaGetLastError());
   sc->last_m = M;
 }

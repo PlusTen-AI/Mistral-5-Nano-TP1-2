@@ -514,8 +514,35 @@ class Engine {
   uint64_t rs_have_gen_ = 0;
   std::vector<uint64_t> kv_gen_;  // per slot: bumped when rows below its history may change (reset, set_history, ckpt)
   bool rs_alloc();                // the stages (at init with the patch on, else at the first such step); false: none
-  uint8_t* rs_stage(int di) const { return rs_stage_ + size_t(di) * kRsStageRows * kDsaRow; }
+  // P4886 dsa_rs_long: the stages' rows a layer (kRsStageRowsHi when made with the patch on, else kRsStageRows) and the
+  // split's reach this step (model.cc rs_lim: kRsMaxPosHi with the patch on and the long stages, else kRsMaxPos)
+  int rs_stage_rows_ = kRsStageRows;
+  int rs_lim() const;
+  uint8_t* rs_stage(int di) const { return rs_stage_ + size_t(di) * rs_stage_rows_ * kDsaRow; }
   int rs_gather(int di, bool async, cudaStream_t s);  // dsa.ctx's collective (a ticket, or −1)
+  // P4885 dsa_fk (layer.cc dsa.kctx / kstore / sel / merge; Mistral 5 Flash's P1448): a P4882 lanes step (fk_on_)
+  // selects each rank's attended rows (rs_rows' part) against every index key of the slot — both ranks' keys of
+  // positions below kRsMaxPos in one stage a layer, in token order ([kDsaLayers][kRsMaxPos / 64] blocks of 8448 B: the
+  // key cache's block form, one rank's view: token t at block t / 64; Nano 8 layers: 132 MiB) — the global top 2048
+  // directly (no threshold exchange, no share records). The stage holds slot fk_have_slot_'s keys below fk_have_ while
+  // its kv_gen_ is fk_have_gen_; dsa.kctx fetches fk_from_ … the step's start a layer (fk_gather); each step's rows are
+  // written by dsa.kstore. d_fkseq_: the lanes' own-part views
+  bool owo_loaded_ = false;  // P4887 gdp_owo: every GDP block's whole wo loaded (load_model with the patch on)
+  bool fk_on_ = false, fk_tried_ = false;
+  int fk_from_ = 0, fk_have_slot_ = -1;
+  long fk_have_ = 0;
+  uint64_t fk_have_gen_ = 0;
+  uint8_t* fk_stage_ = nullptr;
+  DsaSeq* d_fkseq_ = nullptr;
+  std::vector<DsaSeq> fkseq_;
+  static constexpr long kFkBlockBytes = 64L * kIdxKeyRow, kFkBlocks = kRsMaxPos / 64;
+  bool fk_alloc();
+  DsaKeys fk_keys(int di) const {
+    DsaKeys k;
+    k.keys = fk_stage_ + size_t(di) * kFkBlocks * kFkBlockBytes, k.slot_blocks = 0, k.rank = 0, k.nrank = 1;
+    return k;
+  }
+  int fk_gather(int di, bool async, cudaStream_t s);  // dsa.kctx's collective (a ticket, or −1)
   int* d_vrows_ = nullptr;  // vision: the given rows (device [max_rows]), their count, the embeddings
   int nv_ = 0;
   const bf16* vemb_ = nullptr;
