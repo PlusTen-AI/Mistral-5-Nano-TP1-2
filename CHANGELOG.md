@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.24 — 2026-12-31
+- common: link: the worker's awake child process removed — no second CPU core kept spinning while serving (only engines with server.link_spin_ms on had it)
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.23 — 2026-12-31
 - fix: with `server.chunk` set above 8,192 (serve.local), a prompt holding an image ran a prompt step of more than 8,192 rows, which stops the engine (a linear's 8,192-row limit). A step holding image rows is now cut at 8,192 rows (`MEDIA_STEP_ROWS`, as Mistral 5 Flash 1.0.30); rows keep their bits whatever step they fall in. Nothing changes at the default chunk of 8,192.
 
