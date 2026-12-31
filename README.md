@@ -22,16 +22,16 @@ code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.2.14, served defaults, effort max, T 1.0, seed 1, 8K context, full
-     replies (cap 8192); TP2 on one pair, TP1 on one Spark of it (the other idle); decode and prefill each on a fresh
-     start; the cold-prompt read is the 128K row of the prefill table (130,611 tokens TP2, 130,610 TP1), the next turn
-     follows it (+10,370 new tokens, 93 % reused). -->
+<!-- NUMBERS: server/bench_lite.py, 2026-12-31, engine 1.2.17, served defaults, effort max, T 1.0, seed 1, 8K context, full
+     replies (cap 8192); TP2 on one pair, TP1 on one Spark of it (the other idle); decode and prefill in one start each;
+     the cold-prompt read is the 128K row of the prefill table (131,072 tokens), the next turn follows it
+     (+9,226 new tokens, 93 % reused). -->
 | Mistral-5-Nano (served defaults · effort max) | TP2 · two Sparks | TP1 · one Spark |
 | :--- | ---: | ---: |
-| reading a cold 128K-token prompt | **7,930 tok/s** · 16.5 s | **5,285 tok/s** · 24.7 s |
-| the next turn (+10,370 new tokens), first token | **2.04 s** | **2.56 s** |
-| one agent writing code, tok/s | **110.2** | **69.2** |
-| four agents at once, total, tok/s | **285.5** | **178.1** |
+| reading a cold 128K-token prompt | **8,600 tok/s** · 15.2 s | **5,234 tok/s** · 25.0 s |
+| the next turn (+9,226 new tokens), first token | **1.53 s** | **2.33 s** |
+| one agent writing code, tok/s | **103.5** | **70.0** |
+| four agents at once, total, tok/s | **292.5** | **189.7** |
 
 **1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 20M tokens (≈ 23M uncapped) · one
 Spark: 8 at once, ≈ 5.6M tokens.**
@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -127,26 +127,24 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.14, 2026-12-30); the
-     prefill table from a prefill run on a fresh start; the tokens read are TP2's (TP1 reads up to 4 tokens more or fewer
-     on the same prompts); the needle line from checks/server_check.py; the 8K row
-     re-measured at exactly 8,192 tokens on the 1.2.15 tree (2026-12-30). -->
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.17, 2026-12-31);
+     prompts sized to the exact token count; the needle line from checks/server_check.py. -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
 | :--- | ---: | ---: | ---: | ---: |
-| 1 agent writing code | **110.2** | 53 % | **69.2** | 55 % |
-| 4 at once writing code (total) | **285.5** | 57 % | **178.1** | 55 % |
-| 1 agent writing prose | 105.8 | 53 % | 72.9 | 55 % |
-| 4 at once writing prose (total) | **312.9** | 56 % | **197.6** | 55 % |
+| 1 agent writing code | **103.5** | 53 % | **70.0** | 53 % |
+| 4 at once writing code (total) | **292.5** | 56 % | **189.7** | 56 % |
+| 1 agent writing prose | 122.2 | 57 % | 71.0 | 54 % |
+| 4 at once writing prose (total) | **325.2** | 59 % | **200.5** | 56 % |
 
-| Prefill (a cold prompt · one request · tokens read) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
+| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
 | :--- | ---: | ---: | ---: | ---: |
-| 8K · 8,192 | 7,718 | 1.06 s | 5,375 | 1.52 s |
-| 32K · 46,612 | 7,991 | 5.83 s | 5,363 | 8.69 s |
-| 64K · 65,501 | **8,046** | 8.14 s | **5,378** | 12.18 s |
-| 128K · 130,611 | 7,930 | 16.47 s | 5,285 | 24.71 s |
-| 256K · 261,145 | 7,498 | 34.83 s | 4,938 | 52.89 s |
+| 8K | 8,550 | 0.96 s | 5,269 | 1.55 s |
+| 32K | **8,860** | 3.70 s | **5,489** | 5.97 s |
+| 64K | 8,812 | 7.44 s | 5,415 | 12.10 s |
+| 128K | 8,600 | 15.24 s | 5,234 | 25.04 s |
+| 256K | 7,856 | 33.37 s | 4,907 | 53.42 s |
 
-The next turn, after the 128K read (+10,370 new tokens, 93 % reused): first token in **2.04 s** on two Sparks, **2.56 s**
+The next turn, after the 128K read (+9,226 new tokens, 93 % reused): first token in **1.53 s** on two Sparks, **2.33 s**
 on one.
 
 A prompt near the 1M limit (998,936 tokens) is read and answered in 333 s on two Sparks (engine 1.0.0) and in 305 s
