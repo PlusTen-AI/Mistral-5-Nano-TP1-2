@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.22 — 2026-12-31
+- fix: a short prompt step on a warm slot (under 1,024 new tokens: a continued conversation or a cached prefix) below position 131,072 read stale attention rows of the other rank for the positions it had not seen in a prompt step — the reply's own tokens, or every row after a cache restore or another request on another slot. The error was silent (finite logits, worse predictions). Such a step now fetches the missing rows first, as long prompt steps always did (Mistral 5 Flash 1.0.29's fix). Long prompt steps and decoding are unchanged (same bits).
+
 ## 1.2.21 — 2026-12-31
 - common: stall watch: every line of a later stall block printed too
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

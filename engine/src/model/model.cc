@@ -737,6 +737,14 @@ void Engine::run_step() {
                                         patch::on(patch::moe_lat_side))))
       pm.sides = true;  // (P4805 / P4806 / P4807 / P4817: each op's own gate keeps it on main when its patch is off)
   }
+  // P4820: a row-split prompt step not in lanes (eager: M < 1,024; the decode path: M ≤ 64) — the stage's missing peer
+  // rows (rs_from_ … rs_p0_: decode rows, or every row after a reset / restore / set_history / another slot) fetched
+  // here, one gather a DSA layer before the step: those plans are core/program build_dec's, which never issues dsa.ctx
+  // (its PColl::on is false — it must stay out of decode plans). Without it such a step attended stale stage rows (an
+  // older row's bytes: silent). The same rows the lanes plan's dsa.ctx gathers (the page of this step's first tokens
+  // too: rewritten by dsa.kv after) — Mistral 5 Flash 1.0.29's fix
+  if (rs_on_ && mode != kLanes)
+    for (int di = 0; di < kDsaLayers; di++) rs_gather(di, false, s_);
   // lane sub-steps (one sequence)
   ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
   if (mode == kLanes)
@@ -805,8 +813,11 @@ void Engine::run_step() {
   prog_.set_row(b_->bU, long(lay_r_ ? kHidden + (lay_c_ ? kRcW : kRxW) : lat2 ? kHidden + kMoeLatent : kHidden) * 2);
   const auto& P = prog_.plan(M, pm);
   if (graph) {
+    // (rs: a decode-path prompt step's row split — its calls read rs_split_ at capture; a step reaching past the split's
+    // reach shares maxpos_'s bucket with one wholly past it)
+    const long rs = rs_on_ ? rs_split_ : -1;
     prog_.run(P, &graphs_,
-              {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(vcert_), long(tree_)},
+              {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(vcert_), long(tree_), rs},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
