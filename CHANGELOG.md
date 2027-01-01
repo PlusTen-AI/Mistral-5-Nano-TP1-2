@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.25 — 2027-01-01
+- fix: a prompt read again from the prefix cache now gives the same reply as the first, cold read — P4887 gdp_owo off by default (the same cause as Mistral 5 Flash 1.0.33; TP2 only); prefill ≈ +2 % (+21 / +20 ms an 8,192-token chunk at 0 / 122,880), 151 MB a rank less weights
+- common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.24 — 2026-12-31
 - common: link: the worker's awake child process removed — no second CPU core kept spinning while serving (only engines with server.link_spin_ms on had it)
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
