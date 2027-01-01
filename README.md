@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.26** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.27** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Performance
 

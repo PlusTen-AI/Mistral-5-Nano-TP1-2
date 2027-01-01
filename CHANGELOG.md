@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.27 — 2027-01-01
+- fix: a follow-up to a request that stopped on its first token is read from the slot's checkpoint on the 64-token grid instead of in place (CONTINUE_ALIGN 64) — the same bits as a fresh read of the same text
+- common: server: `CONTINUE_ALIGN` (server/model.py, default 1: no change) — a slot whose history ends at its last prompt's end off a multiple of it is restored from its checkpoint instead of continued in place
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.26 — 2027-01-01
 - speed: P4887 gdp_owo on again (TP2), now chosen by row kind: every prompt step takes the whole-wo form, generated rows the halves — the same reply cold or warm; an 8,192-token chunk −21 / −20 ms at 0 / 122,880, 151 MB a rank more weights
 - speed: P840 cert_head at TP2 for every verify size: a rank whose part has no tile to compute no longer computes its whole head part — verify −0.3 … −0.8 ms, the same tokens

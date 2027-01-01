@@ -80,6 +80,12 @@ PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a seque
 # read run the same chunks.
 CKPT_ALIGN = 64
 
+# MODEL: a slot whose history ends at its last prompt's end (a request that stopped on its first token: no decode row
+# read) is continued in place only at multiples of it; else the slot's checkpoint below restores and the rows from there
+# are read again — so the rows run a cold read's chunks: a prompt step that starts inside a GDP chunk (P2966) has the
+# same arithmetic but other bits than one read of the same tokens (the chunk's earlier positions neutral). Flash's hook
+CONTINUE_ALIGN = CKPT_ALIGN
+
 # MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): at TP2 a
 # one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
 # several sequences by the position split (pages of 256 positions a rank: kernels/dsa kDsaPage, two partials folded) —
