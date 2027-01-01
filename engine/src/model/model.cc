@@ -49,10 +49,11 @@ namespace {
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace and picks among paths that give the same list — dsa.md)
-// P840 at TP2: verify steps of at least this many rows (m5n-spd b5 staged at the same rows: 1 row 16.7 → 18.5 ms, 4 rows
-// 19.9 → 19.2, 4 × 4 30.5 → 30.2; b6 served-form rounds with ≥ 2 rows, rows-adjusted verify vs off: c1 prose +0.1, code +0.4,
-// c4 prose −0.4, code −0.2 ms — so the c4-sized steps only; smaller steps keep the full head)
-constexpr int kCertMinRowsTp2 = 9;
+// P840 at TP2: verify steps of at least this many rows — every size since 2027-01-01 (nano-spd r1, step_prof at 8,225,
+// window 5.3, off → on: 1 row 16.7 → 16.3 ms, 4 rows 19.9 → 19.1, 4 × 1 20.8 → 20.5, 4 × 4 31.0 → 30.7), after kernels/cert
+// stopped a part with no kept tile from falling back to its whole head (b5's 1-row loss, 16.7 → 18.5: the peer waited for
+// that full head at the logits' gather). Was 9 (12-30 b5 / b6)
+constexpr int kCertMinRowsTp2 = 1;
 int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
 template <class T>
 T* dmalloc(size_t n) {
@@ -672,10 +673,9 @@ void Engine::run_step() {
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (prefill_ && B == 1 && M >= 1024 && !nv_ && patch::on(patch::pf_lanes)) {
       const char* e = std::getenv(PLUS_ENV("PF_LANES"));
-      // P4878 pf_lanes_2k (Mistral 5 Flash's P4822): a prompt step of more than 4 lanes of 2,048 rows in lanes of
-      // 2,048 (a 12,288-row chunk: 6, as an 8,192-row step's 4) — 4 otherwise; M5N_PF_LANES (dev) over both
-      const int dflt = patch::on(patch::pf_lanes_2k) ? std::max(4, M / 2048) : 4;
-      const int want = std::clamp(e && *e ? std::atoi(e) : dflt, 2, kMaxLanes);
+      // 4 lanes (M5N_PF_LANES: dev). (P4878 pf_lanes_2k — lanes of 2,048 above 8,192-row steps — retired 2027-01-01:
+      // no step is larger, common linear's kMaxRows)
+      const int want = std::clamp(e && *e ? std::atoi(e) : 4, 2, kMaxLanes);
       lanes_.plan(M, want, 128);
       // P261 with an odd M: the last lane's rows are odd — Lanes::odd_last, rank 1's SP part running one scratch row
       // past the step (row M < max_rows of every activation buffer: computed from whatever is there, never read; the
@@ -700,9 +700,11 @@ void Engine::run_step() {
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
-  // P4887 gdp_owo: its plan form (gdp.cx's exchange, gdp.wo row-owned) only in a lanes plan with SP and the whole wo
-  // loaded — the gate the plans read (keyed by the patch state), set every step
-  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && rwp_step_ && owo_loaded_ && b_->OCX);
+  // P4887 gdp_owo: its plan form (gdp.cx's exchange / gather, gdp.wo on the whole wo, no all-reduce of U) in EVERY
+  // prompt step with the whole wo loaded — option B (2027-01-01): the form picked by the row kind, never by the step
+  // form (lanes with or without SP, eager, the decode path); decode / verify steps keep the halves. The gate the plans
+  // read (keyed by the patch state), set every step
+  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && prefill_ && owo_loaded_ && b_->OCX);
   // P4885 dsa_fk: a P4882 step run in lanes with SP (its rows the lanes' parts) — the stage from fk_from_ (its key
   // stages hold positions below kRsMaxPos: a P4886 step reaching past them takes the threshold exchange — the same list)
   fk_on_ = false;

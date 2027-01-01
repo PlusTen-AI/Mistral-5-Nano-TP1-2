@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.26 — 2027-01-01
+- speed: P4887 gdp_owo on again (TP2), now chosen by row kind: every prompt step takes the whole-wo form, generated rows the halves — the same reply cold or warm; an 8,192-token chunk −21 / −20 ms at 0 / 122,880, 151 MB a rank more weights
+- speed: P840 cert_head at TP2 for every verify size: a rank whose part has no tile to compute no longer computes its whole head part — verify −0.3 … −0.8 ms, the same tokens
+- common: server: `response_format` together with `tools` is no longer refused (400): with `tool_choice` required or a named tool the call is forced and the schema set aside; with `auto` on engines that guide calls the reply is either a call or the schema's JSON
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.25 — 2027-01-01
 - fix: a prompt read again from the prefix cache now gives the same reply as the first, cold read — P4887 gdp_owo off by default (the same cause as Mistral 5 Flash 1.0.33; TP2 only); prefill ≈ +2 % (+21 / +20 ms an 8,192-token chunk at 0 / 122,880), 151 MB a rank less weights
 - common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)

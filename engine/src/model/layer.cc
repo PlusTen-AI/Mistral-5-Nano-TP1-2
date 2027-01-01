@@ -362,6 +362,7 @@ void Engine::build_program() {
           u = R0(c, b_->U, H), n = size_t(c.n) * size_t(H + lx);
         });
     o.coll.need = 0, o.coll.on = mix_op;
+    o.coll.off = patch::gdp_owo_step;  // (P4887 option B: a prompt step's U complete on each rank — no all-reduce)
     o.coll.reads = {b.bLAT};  // (P4817: the side experts' latent rows — joined before the all-reduce that sums them)
     return o;
   };
@@ -487,9 +488,10 @@ void Engine::build_program() {
     return o;
   };
 
-  // P4887 gdp_owo: this call runs P4889's form (a lanes plan's call with the gate on: gdp.cx's exchange of every lane
-  // row, gdp.wo on this rank's SP rows)
-  auto owo = [this](const PCtx& c) { return prefill_ && c.lane >= 0 && patch::on(patch::gdp_owo_step); };
+  // P4887 gdp_owo: this call runs P4889's form (a prompt step with the gate on — every prompt step form: gdp.cx's
+  // exchange / gather, gdp.wo on the whole wo over both ranks' heads; 2027-01-01 option B: picked by the row kind, a
+  // prompt row's wo the same one fp32 chain over K 1,536 in lanes (SP: this rank's rows), eager and decode-path steps)
+  auto owo = [this](const PCtx& c) { (void)c; return prefill_ && patch::on(patch::gdp_owo_step); };
   // ---- GDP mixer (32 blocks): the merged projection (this rank's heads) → the core → wo (input half) → all-reduce
   auto gdp_ops = [&](std::vector<POp>& v, bool moe) {
     {
@@ -558,13 +560,15 @@ void Engine::build_program() {
     // of its own SP rows, into OCX's slot of that rank: [2][768] = the whole wo's input in head order) → gdp.wo
     // row-owned (core/program POp::sp_own: its own rows, every head, the whole wo — its all-reduce not issued; wr.attn,
     // an SP op, reads U's own rows): 1,536 B a row cross instead of the reduce-scatter of U (6,144 B). Every other plan:
-    // nothing (the gather never issued)
+    // nothing (the gather never issued). Option B (2027-01-01): the same in every prompt step form — a lanes plan
+    // without SP, an eager plan (< 1,024 rows) and the decode path (≤ 64 prompt rows) gather the peer's 768 of every
+    // row (1,536 B a row) and run the whole wo on every row on both ranks (U complete on each: gdp.wo's and ar.mix's
+    // all-reduces not issued — PColl::off). Decode / verify steps (the gate off): the halves + the all-reduce as before
     if (b.bOCX >= 0) {
       POp o = op("gdp.cx", {b.bCORE}, {b.bOCX}, Rows::kHeads);
       o.prompt_none_off = patch::gdp_owo_step, o.dec_none = true;
       o.coll.kind = PColl::kGather, o.coll.reads = {b.bCORE}, o.coll.writes = {b.bOCX};
-      o.coll.need = patch::gdp_owo_step, o.coll.xchg = patch::gdp_owo_step;
-      o.coll.on = [] { return false; };  // (decode plans: never)
+      o.coll.need = patch::gdp_owo_step, o.coll.xchg = patch::gdp_owo_step;  // (decode plans: `need` — a prompt step's)
       o.coll.pieces = [this, R0](const PCtx& c, AgPiece* pc) {
         const long row = long(kGdpCore) * 2;
         pc[0] = AgPiece{R0(c, b_->CORE, kGdpCore), R0(c, b_->OCX, 2 * kGdpCore), row, 2 * row, 0, row, int(row)};
@@ -587,6 +591,7 @@ void Engine::build_program() {
       o.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.blocks[L].g.wo, v); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bU;
       o.coll.on = plain_gmix;  // (P4946 / P4817: ar.mix's)
+      o.coll.off = patch::gdp_owo_step;  // (P4887 option B: U complete on each rank in every prompt plan)
       o.sp = true, o.sp_own = patch::gdp_owo_step;  // (P4887)
       v.push_back(o);
     }
