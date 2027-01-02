@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.30 — 2027-01-02
+- common: README: prefill tables from the SparkModelBench P6 prefill lane
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.29 — 2027-01-02
 - speed: first token: a cold prompt's last piece is one step that saves its checkpoints inside it (the engine's last_ckpts, Flash's form) — not a fill and a step of the last 1 … 64 rows: served cold 8K TP2 0.887 → 0.834 s, TP1 1.438 → 1.360 s, 32K −49 / −74 ms — the same bits
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
