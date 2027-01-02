@@ -572,7 +572,8 @@ void run_shape(const expert::lata8::Experts<SS>& d, const expert::lata8::Scratch
                const expert::lata8::KScratch<SS>& ks, const expert::lata8::fu::Scratch<SS>& fs, const MoeScratch* sc,
                const int* ids, const float* w, int M, OutT* part, int ld, cudaStream_t s) {
   if (M > 64 && patch::on(patch::moe_pf) && patch::on(patch::moe_pf_dn) && patch::on(patch::moe_pf_fu))
-    expert::lata8::fu::run<SS, Act>(d, c, fs, ds, sc->zq, sc->zs, ids, w, M, part, ld, s);
+    expert::lata8::fu::run<SS, Act>(d, c, fs, ds, sc->zq, sc->zs, ids, w, M, part, ld, s,
+                                     patch::on(patch::moe_pf_fw));
   else if (M > 64 && patch::on(patch::moe_pf) && patch::on(patch::moe_pf_dn))
     expert::lata8::pf::run_dn<SS, Act>(d, c, ps, ds, sc->zq, sc->zs, ids, w, M, part, ld, s);
   else if (M > 64 && patch::on(patch::moe_pf))

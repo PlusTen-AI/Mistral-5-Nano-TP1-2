@@ -30,7 +30,11 @@ DeepGEMM logits, the exact softmax).
      o · rcp(l) bitwise on every fp32 l in [1, 2^16) (random o; the old IEEE o / l: the values that differ), the
      rank merge's (Σ w p) · (1.0f / den) == k_merge's lse_mix<2, true> bitwise on both steps' partials; the
      attention's partials and merged o with the patch off vs on: the elements that differ
-  python3 engine/tests/test_dsa.py [--lc | --rcp]     (dev container, one GPU)"""
+  PFR (--pfr: only this) P2979 dsa_pfr_bulk: k_pfr's bulk-row loader (form 2) against today's cp.async pieces (form 1),
+     one slot of 131,076 tokens (world-1 rows, random K / V), lists as the rule shapes them (every token below 2048,
+     else 2048 random tokens ≤ the row, ascending): 8192 rows @0 and 8192 rows @122,880 — o and lse bit for bit, µs
+     (median of 5, one GPU); a build with PLUS_PFR_KO also times the knockout forms 8 / 9 / 10 (pf.cuh)
+  python3 engine/tests/test_dsa.py [--lc | --rcp | --pfr]     (dev container, one GPU)"""
 import functools
 import math
 import os
@@ -577,6 +581,67 @@ def m_ws_row(max_pos):  # bytes a row of idx_ws_bytes at this position (two rank
     return int(m.ws_bytes(1, max_pos))
 
 
+
+# ======================================================================================================================
+# PFR (--pfr): P2979 dsa_pfr_bulk — k_pfr's bulk-row loader against the cp.async pieces, bits + µs
+# ======================================================================================================================
+def pfr():
+    CAPP, NTOK = 135168, 131076
+    G = torch.zeros(CAPP, 528, dtype=torch.uint8, device=dev)
+    G2 = torch.zeros(CAPP // 2, 528, dtype=torch.uint8, device=dev)
+    for a in range(0, NTOK, 16384):
+        c = min(16384, NTOK - a)
+        sl = torch.zeros(c, dtype=torch.int32, device=dev)
+        ps = torch.arange(a, a + c, dtype=torch.int32, device=dev)
+        k, v = bf16r(c, D), bf16r(c, D)
+        m.kv_store(k, v, sl, ps, G, CAPP, 0, 1)
+        m.kv_store(k, v, sl, ps, G2, CAPP // 2, 0, 2)  # rank 0's rows of the position split (world 2, ≥ 131,072)
+    ko = os.environ.get("PFR_KO") == "1"
+    for name, p0, M in (("8192 rows @0", 0, 8192), ("8192 rows @122,880", 122880, 8192)):
+        pos = torch.arange(p0, p0 + M, device=dev)
+        idx = torch.full((M, TOP), -1, dtype=torch.int32, device=dev)
+        for a in range(0, M, 256):
+            pp = pos[a:a + 256]
+            n = int(pp.max()) + 1
+            sc = torch.rand(pp.numel(), n, device=dev)
+            sc[torch.arange(n, device=dev)[None, :] > pp[:, None]] = -1.0
+            k = min(TOP, n)
+            top = torch.sort(torch.topk(sc, k, dim=1).indices, dim=1).values.int()
+            ok = torch.gather(sc, 1, top.long()) >= 0  # (rows with ≤ 2048 tokens: their own tokens, then −1)
+            idx[a:a + 256, :k] = torch.where(ok, top, torch.full_like(top, -1))
+        idx = torch.sort(torch.where(idx < 0, torch.full_like(idx, 2 ** 31 - 1), idx), dim=1).values
+        cnt = (idx < 2 ** 31 - 1).sum(1).int()
+        idx = torch.where(idx == 2 ** 31 - 1, torch.full_like(idx, -1), idx).contiguous()
+        q = bf16r(M, H * D)
+        sl32 = torch.zeros(M, dtype=torch.int32, device=dev)
+
+        def run(form, w2=False):  # world 1: o (the binding gives no lse there); w2: rank 0's partials + lse
+            m.pf_form(form)
+            o = m.attn(q, idx, cnt, sl32, G2, CAPP // 2, 0, 2, True, False) if w2 else \
+                m.attn(q, idx, cnt, sl32, G, CAPP, 0, 1, True, False)
+            m.pf_form(-1)
+            return o
+        forms = [2] + ([11] if ko else [])
+        ref, ref2 = run(1), run(1, True)
+        for f in forms:
+            new, new2 = run(f), run(f, True)
+            same = torch.equal(new[0].view(torch.int16), ref[0].view(torch.int16))
+            same2 = torch.equal(new2[0].view(torch.int32), ref2[0].view(torch.int32)) and \
+                torch.equal(new2[1].view(torch.int32), ref2[1].view(torch.int32))
+            nd = int((new[0].view(torch.int16) != ref[0].view(torch.int16)).any(1).sum())
+            res(f"PFR {name} bits form {f}", same and same2,
+                f"== form 1 (pieces): world 1 o {'same' if same else f'differs ({nd} rows)'}, world 2 rank 0 partials + "
+                f"lse {'same' if same2 else 'differ'} · keys a row mean {float(cnt.float().mean()):.0f}")
+        tm = {"pieces (1)": timed(lambda: run(1)), "bulk (2)": timed(lambda: run(2))}
+        if ko:
+            tm.update({"bulk NB 3 at 3 CTAs (11)": timed(lambda: run(11))})
+        print(f"[dsa] PFR {name} µs: " + " | ".join(f"{k} {v:.0f}" for k, v in tm.items()))
+
+
+if "--pfr" in sys.argv:
+    pfr()
+    print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")
+    sys.exit(1 if FAIL else 0)
 if "--lc" in sys.argv:
     lc()
     print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")

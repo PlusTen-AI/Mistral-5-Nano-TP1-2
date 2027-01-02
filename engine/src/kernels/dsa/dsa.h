@@ -251,7 +251,8 @@ void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const 
                  const uint8_t* stage, bf16* o, long ldo, cudaStream_t s);
 
 // ---- parts (tests) ----------------------------------------------------------------------------------------------------
-// tests: the prefill attention's form — −1 by P2970 dsa_pfm, 0 k_pf (P2034 as set), 1 k_pfr
+// tests: the prefill attention's form — −1 by P2970 dsa_pfm / P2979 dsa_pfr_bulk, 0 k_pf (P2034 as set), 1 k_pfr,
+// 2 k_pfr with P2979's bulk-row loader
 void dsa_pf_form(int form);
 // tests (test_dsa.py --rcp): the output normalization of n values — MqaPol's o · rcp(l) (rcp: P4874) or IEEE o / l
 void dsa_test_onorm(const float* o, const float* l, int n, bool rcp, float* y, cudaStream_t s);

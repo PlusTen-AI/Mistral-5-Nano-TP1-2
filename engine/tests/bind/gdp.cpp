@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "core/log.h"
@@ -15,6 +16,10 @@ namespace {
 using PLUS_NS::bf16;
 namespace N = PLUS_NS;
 N::GdpW W;
+// the head count (12: TP2's rank; M5N_GDP_HEADS=24 at import: world 1's — every array and row at 24 heads, and shape()
+// exported for test_delta's gdp_shape)
+int g_h = N::kGdpH;
+N::GdpShape shp() { return N::gdp_shape(g_h); }
 torch::Tensor w_conv, w_A, w_dt, w_norm, w_L;  // owners of W's arrays (w_L: A_log, P4876 / P4877's policies)
 
 struct Ptrs {  // device arrays for one call (graph-free tests: refilled per call)
@@ -66,7 +71,7 @@ uint8_t* row(const torch::Tensor& t, int i, int64_t bytes) {
   TORCH_CHECK(i >= 0 && i < t.size(0), "slot ", i);
   return t.data_ptr<uint8_t>() + size_t(i) * bytes;
 }
-int64_t sbytes() { return int64_t(N::gdp_state_bytes()); }
+int64_t sbytes() { return int64_t(N::gdp_state_bytes(g_h)); }
 int64_t rbytes() { return int64_t(N::gdp_rec_bytes()); }
 
 void put_states(const torch::Tensor& blobs, const std::vector<int>& idx, N::GdpState* dst, N::GdpState** ptrs,
@@ -74,7 +79,7 @@ void put_states(const torch::Tensor& blobs, const std::vector<int>& idx, N::GdpS
   const int n = int(idx.size());
   std::vector<N::GdpState> h(n);
   std::vector<N::GdpState*> p(n);
-  for (int i = 0; i < n; i++) h[i] = N::gdp_state_at(row(blobs, idx[i], sbytes())), p[i] = dst + i;
+  for (int i = 0; i < n; i++) h[i] = N::gdp_state_at(row(blobs, idx[i], sbytes()), g_h), p[i] = dst + i;
   CUDA_CHECK(cudaMemcpyAsync(dst, h.data(), n * sizeof(h[0]), cudaMemcpyHostToDevice, s));
   CUDA_CHECK(cudaMemcpyAsync(ptrs, p.data(), n * sizeof(void*), cudaMemcpyHostToDevice, s));
 }
@@ -88,13 +93,13 @@ void put_recs(const torch::Tensor& rec, const std::vector<int>& idx, N::GdpRec* 
   CUDA_CHECK(cudaMemcpyAsync(ptrs, p.data(), n * sizeof(void*), cudaMemcpyHostToDevice, s));
 }
 N::GdpIn make_in(const torch::Tensor& y) {
-  TORCH_CHECK(y.is_cuda() && y.dtype() == torch::kBFloat16 && y.stride(1) == 1 && y.size(1) == N::kGdpN &&
+  TORCH_CHECK(y.is_cuda() && y.dtype() == torch::kBFloat16 && y.stride(1) == 1 && y.size(1) == shp().n &&
                   (y.stride(0) * 2) % 16 == 0,
-              "y: bf16 [M, 9264] row-major");
-  return N::gdp_in(reinterpret_cast<const bf16*>(y.data_ptr()), y.stride(0));
+              "y: bf16 [M, the shape's n] row-major");
+  return N::gdp_in(reinterpret_cast<const bf16*>(y.data_ptr()), y.stride(0), g_h);
 }
 bf16* B16(const torch::Tensor& t) {
-  TORCH_CHECK(t.is_cuda() && t.dtype() == torch::kBFloat16 && t.is_contiguous() && t.size(1) == N::kGdpCore, "core");
+  TORCH_CHECK(t.is_cuda() && t.dtype() == torch::kBFloat16 && t.is_contiguous() && t.size(1) == shp().core, "core");
   return reinterpret_cast<bf16*>(t.data_ptr());
 }
 
@@ -102,8 +107,8 @@ bf16* B16(const torch::Tensor& t) {
 // gdp_upload
 void set_weights(torch::Tensor conv_w, torch::Tensor A_log, torch::Tensor dt_bias, torch::Tensor norm_w) {
   w_conv = conv_w.contiguous(), w_dt = dt_bias.to(torch::kFloat32).contiguous(), w_norm = norm_w.contiguous();
-  TORCH_CHECK(w_conv.dtype() == torch::kBFloat16 && w_conv.numel() == N::kGdpQKV * 4, "conv_w");
-  TORCH_CHECK(w_norm.dtype() == torch::kBFloat16 && w_norm.numel() == N::kGdpCore, "norm_w");
+  TORCH_CHECK(w_conv.dtype() == torch::kBFloat16 && w_conv.numel() == shp().qkv * 4, "conv_w");
+  TORCH_CHECK(w_norm.dtype() == torch::kBFloat16 && w_norm.numel() == shp().core, "norm_w");
   auto al = A_log.to(torch::kCPU, torch::kFloat32).contiguous();
   auto a = torch::empty_like(al);
   for (int i = 0; i < al.numel(); i++) a.data_ptr<float>()[i] = -std::exp(al.data_ptr<float>()[i]);
@@ -112,6 +117,7 @@ void set_weights(torch::Tensor conv_w, torch::Tensor A_log, torch::Tensor dt_bia
   W.conv_w = reinterpret_cast<const bf16*>(w_conv.data_ptr());
   W.A = w_A.data_ptr<float>(), W.dt_bias = w_dt.data_ptr<float>(), W.A_log = w_L.data_ptr<float>();
   W.norm_w = reinterpret_cast<const bf16*>(w_norm.data_ptr());
+  W.heads = g_h;
 }
 
 // kind 0 dec, 1 prefill; blobs [N, state_bytes] uint8; sequence b uses slot slots[b]; seq_start host [B+1]; pos0: each
@@ -205,6 +211,16 @@ std::vector<torch::Tensor> gates(torch::Tensor x, torch::Tensor dtb, torch::Tens
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  if (const char* e = std::getenv("M5N_GDP_HEADS"); e && std::atoi(e) == N::kGdpHeads) {
+    g_h = N::kGdpHeads, W.heads = g_h;
+    m.def("shape", [] {
+      const N::GdpShape d = shp();
+      py::dict r;
+      r["H"] = d.h, r["QKV"] = d.qkv, r["Z0"] = d.z0, r["D0"] = d.d0, r["B0"] = d.b0, r["N"] = d.n;
+      r["LB"] = -INFINITY, r["REC_ROWS"] = N::kGdpRecRows, r["REC_ROW"] = int64_t(d.rec_row);
+      return r;
+    });
+  }
   m.def("state_bytes", &sbytes);
   m.def("rec_bytes", &rbytes);
   m.def("set_weights", &set_weights);

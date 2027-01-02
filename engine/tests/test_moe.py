@@ -62,6 +62,9 @@ ap.add_argument("--fu", action="store_true", help="--ab, P2913 only: the fused p
                 "(P2728 + P1200), rank 0 in the other w1 / w2 forms (bytes, P1200, P2728, synthetic compact w2 with and "
                 "without P2728): part fp32 + bf16 bitwise at every --rows (default 96,2048,8192), then µs a call at the "
                 "largest (rank 0 and world 1, serving forms)")
+ap.add_argument("--ws", action="store_true", help="with --ybf / --fu: P2914 moe_pf_fw (k_fw, P2913 warp-specialized) "
+                "only — --ybf: its arm at the prompt sizes (96 / 2,048 / 8,192) == the official finalize, both ranks, and "
+                "its batch invariance; --fu: P2914 == P2981 + P2980 bitwise in every form, then µs P2913 vs P2914")
 a = ap.parse_args()
 a.rows = a.rows or ("4,16,96,8192" if a.ab else "4,16,8192")
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -154,7 +157,8 @@ def official(y32, pidx, w):
 
 if a.ybf:
     gen = torch.Generator(device=dev).manual_seed(7)
-    dflt = {k: m.patch_on(k) for k in ("moe_y_bf16", "moe_pf", "moe_pf_dn", "moe_pf_fu", "moe_scale4", "moe_w2_skip")}
+    dflt = {k: m.patch_on(k) for k in ("moe_y_bf16", "moe_pf", "moe_pf_dn", "moe_pf_fu", "moe_pf_fw", "moe_scale4",
+                                       "moe_w2_skip")}
     HS = []
     for r in range(2):  # the served uploads: P1200 compact scales + P2728 w2 per neuron
         m.patch_set("moe_scale4", True), m.patch_set("moe_w2_skip", True)
@@ -170,13 +174,13 @@ if a.ybf:
     z8 = (c.float() @ down.float().t()).bfloat16().contiguous()
     i8, w8 = m.route(lg, bias)
 
-    def sw(pf, dn, fu, ybf):
+    def sw(pf, dn, fu, ybf, fw=False):
         m.patch_set("moe_pf", pf), m.patch_set("moe_pf_dn", dn), m.patch_set("moe_pf_fu", fu)
-        m.patch_set("moe_y_bf16", ybf)
+        m.patch_set("moe_y_bf16", ybf), m.patch_set("moe_pf_fw", fw)
 
     for r in range(2):
         full = {}
-        for M in (1, 2, 3, 4, 8, 16, 33, 64, 96, 2048, 8192):
+        for M in ((96, 2048, 8192) if a.ws else (1, 2, 3, 4, 8, 16, 33, 64, 96, 2048, 8192)):
             z, ids, w = z8[:M].contiguous(), i8[:M].contiguous(), w8[:M].contiguous()
             sw(M > 64, False, False, False)  # a y-writing path, off: y = d (fp32)
             m.experts(HS[r], sc, z, ids, w, True)
@@ -184,16 +188,20 @@ if a.ybf:
             ref = official(v[4], v[9], w)
             arms = [("decode run_k", (False, False, False))] if M <= 64 else [
                 ("P2913 (served)", (True, True, True)), ("P2981 + P2980", (True, True, False)), ("P2980", (True, False, False))]
+            if a.ws:
+                arms = [("P2914", (True, True, True))]
             for nm_, (pf, dn, fu) in arms:
-                sw(pf, dn, fu, True)
+                sw(pf, dn, fu, True, a.ws)
                 o32 = m.experts(HS[r], sc, z, ids, w, True)
                 o16 = m.experts(HS[r], sc, z, ids, w, False)
                 n32 = int((o32.view(torch.int32) != ref.view(torch.int32)).sum())
                 n16 = int((o16.view(torch.int16) != ref.bfloat16().view(torch.int16)).sum())
                 say(f"ybf rank {r} M {M} {nm_}", n32 == 0 and n16 == 0,
                     f"part fp32 == the official finalize on bf16(y): {n32} differ, bf16 == bf16(that): {n16} differ")
-                if nm_ != "P2980" and (M <= 64 or nm_.startswith("P2913")):
+                if nm_ != "P2980" and (M <= 64 or nm_.startswith("P2913") or nm_ == "P2914"):
                     full[M] = o16
+            if a.ws:
+                continue
             sw(M > 64, False, False, False)
             old = m.experts(HS[r], sc, z, ids, w, True)
             print(f"[moe] ybf rank {r} M {M}: the old form (fp32 y, fma from +0) differs from the official in "
@@ -347,10 +355,11 @@ if a.ab:
         except Exception as ex:  # noqa: BLE001
             ru = []
             print(f"[moe] (cuobjdump: {ex})", flush=True)
-        res = [ru[i + 1].strip().split(" CONSTANT")[0] for i, x in enumerate(ru[:-1]) if "k_fu" in x]
+        res = [ru[i + 1].strip().split(" CONSTANT")[0] for i, x in enumerate(ru[:-1])
+               if "k_fu" in x or (a.ws and "k_fw" in x)]
         spill = [x for x in res if " STACK:0 " not in f" {x} " or " LOCAL:0 " not in f" {x} "]
         print("[moe] k_fu resources: " + " | ".join(res), flush=True)
-        say("k_fu (P2913) built without spills (STACK 0, LOCAL 0)", bool(res) and not spill, f"{len(spill)} spill")
+        say("k_fu (P2913)" + (" + k_fw (P2914)" if a.ws else "") + " built without spills (STACK 0, LOCAL 0)", bool(res) and not spill, f"{len(spill)} spill")
         if not res or spill:
             print("[moe] FAIL: k_fu not run (resources)", flush=True)
             sys.exit(1)
@@ -388,8 +397,9 @@ if a.ab:
         m.patch_set("moe_pf", True)
         m.patch_set("moe_pf_dn", True)
 
-        def callf(h, hid, fu, z, ids, w, f32):
+        def callf(h, hid, fu, z, ids, w, f32, fw=False):
             m.patch_set("moe_pf_fu", fu)
+            m.patch_set("moe_pf_fw", fw)
             return m.experts(h, sc1 if hid == 4096 else sc, z, ids, w, f32)
 
         for M in rows:
@@ -401,9 +411,9 @@ if a.ab:
                 d = 0
                 for f32 in (True, False):
                     b = callf(h, hid, False, z, ids, w, f32).clone()
-                    f = callf(h, hid, True, z, ids, w, f32)
+                    f = callf(h, hid, True, z, ids, w, f32, a.ws)
                     d += int((b.view(torch.int16) != f.view(torch.int16)).sum())
-                say(f"M {M} {name} P2913 = P2981+P2980", d == 0, f"part fp32 + bf16: {d} halves differ")
+                say(f"M {M} {name} {'P2914' if a.ws else 'P2913'} = P2981+P2980", d == 0, f"part fp32 + bf16: {d} halves differ")
         M = max(rows)  # µs at the decision shape (a prompt chunk's one experts call)
         c = (torch.randn(M, 3072, device=dev, generator=gen) * prew.float()).bfloat16()
         lg = (c.float() @ gate.float().t()).contiguous()
@@ -411,21 +421,23 @@ if a.ab:
         ids, w = m.route(lg, bias)
         for name, h, hid in forms[:3:2]:  # rank 0 and world 1, serving forms
             res = []
-            for fu in (False, True):
+            for fu, fw in (((True, False), (True, True)) if a.ws else ((False, False), (True, False))):
                 ts = []
                 for i in range((a.reps or 15) + 2):
                     flush.zero_()
                     e0.record()
-                    callf(h, hid, fu, z, ids, w, False)
+                    callf(h, hid, fu, z, ids, w, False, fw)
                     e1.record()
                     torch.cuda.synchronize()
                     if i >= 2:
                         ts.append(e0.elapsed_time(e1) * 1000)
                 ts.sort()
-                res.append(f"{'P2913' if fu else 'P2981+P2980'} {ts[len(ts) // 2]:.1f} ({ts[0]:.1f}–{ts[-1]:.1f})")
+                res.append(f"{'P2914' if fw else 'P2913' if fu else 'P2981+P2980'} {ts[len(ts) // 2]:.1f} "
+                           f"({ts[0]:.1f}–{ts[-1]:.1f})")
             print(f"[moe] M {M} {name} µs a call (bf16 part, median (min–max) of {a.reps or 15}, weights from DRAM): "
                   + " · ".join(res), flush=True)
         m.patch_set("moe_pf_fu", False)
+        m.patch_set("moe_pf_fw", False)
         m.patch_set("moe_scale4", True)
         m.scratch_free(sc)
         m.scratch_free(sc1)

@@ -296,13 +296,21 @@ using R = DsaRule;
 constexpr int kMinN = 12288;  // local tokens from which decode takes the prefix levels and prefill the sampled bound
 int g_path = -1;              // tests (idx_force_path)
 int g_pf_form = -1;           // tests (dsa_pf_form)
+// the prefill attention's form: 0 k_pf, 1 k_pfr (P2970 dsa_pfm), 2 k_pfr with P2979 dsa_pfr_bulk's loader — one choice
+// for every prefill-kind call (dsa_attn's prefill, dsa_attn_rs), so a row's bits never depend on the step's form
+int pf_form() {
+  if (g_pf_form >= 0) return g_pf_form;
+  if (!patch::on(patch::dsa_pfm)) return 0;
+  return patch::on(patch::dsa_pfr_bulk) ? 2 : 1;
+}
 
-// P2970 dsa_pfm: k_pfr (pf.cuh) with NB raw tile buffers, MINB CTAs an SM
-template <int NB, int MINB, class Pol = MqaPol>
+// P2970 dsa_pfm: k_pfr (pf.cuh) with NB raw tile buffers, MINB CTAs an SM; LD its loader form (0 the cp.async pieces,
+// 1 P2979 dsa_pfr_bulk's one bulk copy a row: the same bits)
+template <int NB, int MINB, class Pol = MqaPol, int LD = 0>
 void pfr_launch(const MqaP& P, int M, cudaStream_t s) {
   constexpr size_t smem = sizeof(latent::pfr::Smem<NB>);
   static bool attr = false;
-  auto* k = latent::k_pfr<Pol, NB, MINB>;
+  auto* k = latent::k_pfr<Pol, NB, MINB, LD>;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
     attr = true;
@@ -911,8 +919,11 @@ void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const 
   P.out = DsaOut{}, P.out.o = o, P.out.ldo = ldo, P.M = M, P.G = 1, P.ws = nullptr, P.stage = stage;
   P.rcp = patch::on(patch::dsa_rcp);
   // dsa_attn's prefill forms (the same choice) on the RS policy
-  const int form = g_pf_form >= 0 ? g_pf_form : patch::on(patch::dsa_pfm) ? 1 : 0;
-  if (form == 1) return pfr_launch<2, 4, MqaPolRs>(P, M, s);
+  switch (pf_form()) {
+    case 1: return pfr_launch<2, 4, MqaPolRs>(P, M, s);
+    case 2: return pfr_launch<2, 4, MqaPolRs, 1>(P, M, s);
+    default: break;
+  }
   constexpr size_t smem = sizeof(latent::pf::Smem<MqaPolRs, false>);
   const bool cpa = patch::on(patch::lat_pf_cpa);
   static bool attr[2] = {false, false};
@@ -936,9 +947,15 @@ void dsa_attn(const bf16* q, long ldq, const int* idx, const int* cnt, const int
   if (prefill) {  // one pass a row (pf.cuh): P2970 dsa_pfm k_pfr (the same bits; 2 raw tile buffers, 4 CTAs an SM),
                   // else k_pf (P2034 lat_pf_cpa: the key rows by cp.async pieces, the same bits)
     P.G = 1;
-    const int form = g_pf_form >= 0 ? g_pf_form : patch::on(patch::dsa_pfm) ? 1 : 0;
-    switch (form) {
+    switch (pf_form()) {
       case 1: return pfr_launch<2, 4>(P, M, s);
+      case 2: return pfr_launch<2, 4, MqaPol, 1>(P, M, s);
+#ifdef PLUS_PFR_KO  // (timing probes only: pf.cuh k_pfr's knockout forms)
+      case 8: return pfr_launch<2, 4, MqaPol, 8>(P, M, s);
+      case 9: return pfr_launch<2, 4, MqaPol, 9>(P, M, s);
+      case 10: return pfr_launch<2, 4, MqaPol, 10>(P, M, s);
+      case 11: return pfr_launch<3, 3, MqaPol, 1>(P, M, s);
+#endif
       default: break;
     }
     constexpr size_t smem = sizeof(latent::pf::Smem<MqaPol, false>);

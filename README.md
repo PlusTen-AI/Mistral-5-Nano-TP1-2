@@ -28,7 +28,7 @@ code, which does not run on the Spark.
      (+9,226 new tokens, 93 % reused). -->
 | Mistral-5-Nano (served defaults · effort max) | TP2 · two Sparks | TP1 · one Spark |
 | :--- | ---: | ---: |
-| reading a cold 128K-token prompt | **8,600 tok/s** · 15.2 s | **5,234 tok/s** · 25.0 s |
+| reading a cold 128K-token prompt | **8,972 tok/s** · 14.6 s | **5,348 tok/s** · 24.5 s |
 | the next turn (+9,226 new tokens), first token | **1.53 s** | **2.33 s** |
 | one agent writing code, tok/s | **103.5** | **70.0** |
 | four agents at once, total, tok/s | **292.5** | **189.7** |
@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # checkpoint; two Sparks: worker,
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.27** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.28** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Performance
 
@@ -56,7 +56,7 @@ Every number here is measured the way the engine is used: served defaults, **rea
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
 <!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.17, 2026-12-31);
-     prompts sized to the exact token count; the needle line from checks/server_check.py. -->
+     prompts sized to the exact token count; the needle line from checks/server_check.py; the prefill table re-measured 2027-01-02 on the plus main tree (P2914 moe_pf_fw + P2979 dsa_pfr_bulk): bench_lite --only prefill on a fresh start, C–D pair. -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
 | :--- | ---: | ---: | ---: | ---: |
 | 1 agent writing code | **103.5** | 53 % | **70.0** | 53 % |
@@ -66,11 +66,11 @@ Benchmark figures that mean nothing in real use, such as short runs with reasoni
 
 | Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
 | :--- | ---: | ---: | ---: | ---: |
-| 8K | 8,550 | 0.96 s | 5,269 | 1.55 s |
-| 32K | **8,860** | 3.70 s | **5,489** | 5.97 s |
-| 64K | 8,812 | 7.44 s | 5,415 | 12.10 s |
-| 128K | 8,600 | 15.24 s | 5,234 | 25.04 s |
-| 256K | 7,856 | 33.37 s | 4,907 | 53.42 s |
+| 8K | 7,758 | 1.06 s | 5,183 | 1.58 s |
+| 32K | **9,303** | 3.52 s | **5,707** | 5.74 s |
+| 64K | 9,247 | 7.09 s | 5,654 | 11.59 s |
+| 128K | 8,972 | 14.61 s | 5,348 | 24.51 s |
+| 256K | 8,131 | 32.24 s | 5,107 | 51.33 s |
 
 The next turn, after the 128K read (+9,226 new tokens, 93 % reused): first token in **1.53 s** on two Sparks, **2.33 s**
 on one.

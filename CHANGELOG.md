@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.28 — 2027-01-02
+- speed: prefill: the experts' prompt kernel runs warp-specialized — a producer warpgroup feeds the math warps through mbarriers, no block-wide barrier a stage (P2914 moe_pf_fw, −10 % TP2 / −13 % a call TP1) — and prompt attention loads each key row with one bulk copy (P2979 dsa_pfr_bulk); an 8K chunk TP2 825 → 781 ms, TP1 1,382 → 1,320 ms, the same bits
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.27 — 2027-01-01
 - fix: a follow-up to a request that stopped on its first token is read from the slot's checkpoint on the 64-token grid instead of in place (CONTINUE_ALIGN 64) — the same bits as a fresh read of the same text
 - common: server: `CONTINUE_ALIGN` (server/model.py, default 1: no change) — a slot whose history ends at its last prompt's end off a multiple of it is restored from its checkpoint instead of continued in place
