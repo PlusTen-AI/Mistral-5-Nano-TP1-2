@@ -158,6 +158,28 @@ long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& po
   }
   return g_e->ckpt_inside_done();
 }
+// *opt* server.checkpoint_inside + draft rounds (docs/iface.md last_ckpts; Mistral 5 Flash's form): a prompt's LAST
+// step of one sequence (step(kind, …, false, {}): the last row's logits kept for spec_begin) that also saves its state
+// at each point of `at` (ascending, each rounded down to kCiAlign 64, inside its rows) into checkpoint buffer id[i] —
+// Engine::ckpt_inside_n, the same split as fill_ckpt's at every point (a LAST step is prefill-kind: the same rows and
+// bytes; the GDP state at a point can only be copied while the step passes it — no ckpt_save_at) → each position
+// saved, or −1 (that buffer empty — every buffer when the step throws)
+std::vector<long> last_ckpts(int kind, const std::vector<int>& ids, const std::vector<int>& pos,
+                             const std::vector<int>& slot, const std::vector<int>& ss, const std::vector<long>& at,
+                             const std::vector<int>& id) {
+  ifb::check_kind(kind, ifb::kStepKinds, "last_ckpts");
+  if (at.size() != id.size() || at.size() > size_t(kCiMax))
+    qlog::fail("last_ckpts", "%zu points, %zu buffers (at most %d)", at.size(), id.size(), kCiMax);
+  g_e->ckpt_inside_n(slot.size() == 1 && kind == kLast ? slot[0] : -1, at, id);
+  try {
+    step(kind, ids, pos, slot, ss, false, {}, {});  // (the scheduler's plain LAST step, as called without saves)
+  } catch (...) {
+    g_e->ckpt_inside(-1, 0, -1);  // (a throw before the step took them: no request left for a later one)
+    for (int k : id) g_e->ckpt_drop(k);
+    throw;
+  }
+  return g_e->ckpt_inside_done_n(at.size());
+}
 // P808: the pending run masks of these rows' slots onto their rows of lg [B][kVocab] (every other logit −inf; the
 // penalties after it leave −inf as it is), each used once
 void run_masks(float* lg, const std::vector<int>& slot, cudaStream_t s) {
@@ -653,6 +675,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fill", &fill, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("next") = std::vector<int>{}, nogil());
   m.def("fill_ckpt", &fill_ckpt, nogil());  // *opt* server.checkpoint_inside
+  m.def("last_ckpts", &last_ckpts, nogil());  // *opt* server.checkpoint_inside + draft rounds
   m.def("verify",[](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss) {
     return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true), g_e->logit_rows_last());

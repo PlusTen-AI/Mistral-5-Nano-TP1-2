@@ -363,7 +363,7 @@ void Engine::alloc_buffers() {
   // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
   const size_t S = c_.slots, D = kDecMaxRows;
   si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, S * sizeof(DsaSeq), S * 4, LR * 4, kGdpLayers * S * sizeof(void*),
-            kGdpLayers * S * sizeof(void*), kMaxLanes * sizeof(DsaSeq), (kMaxLanes + 2) * 2 * 4, LR * 4, MR * 4, MR * 4,
+            kGdpLayers * S * sizeof(void*), kMaxLanes * sizeof(DsaSeq), (2 * kMaxLanes + 4 * kCiMax) * 4, LR * 4, MR * 4, MR * 4,
             MR * 4});  // (11: P840's windows — a decode-size array)
   d_ss_ = reinterpret_cast<int*>(si_.at(3));
   d_dseq_ = reinterpret_cast<DsaSeq*>(si_.at(4));
@@ -395,8 +395,8 @@ bool Engine::has_drafter() const {
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos_in, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
                           bool verify, const SpecTree* tree) {
-  const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
-  ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1, ci_row_ = 0;
+  const std::vector<CiReq> ciq = std::move(ci_req_);  // (server.checkpoint_inside: this step's only — a throw below
+  ci_req_.clear(), ci_done_.clear(), ci_pts_.clear();    // leaves none pending)
   const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
   if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos_in.size()) != M)
     qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos_in.size());
@@ -457,7 +457,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (!fl.empty()) flush_gdp(fl);
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
-  if (ciq.id >= 0) ci_begin(ciq, pos, slot, prefill, verify);  // (after the flush: the save holds the committed state)
+  if (!ciq.empty()) ci_begin(ciq, pos, slot, prefill, verify);  // (after the flush: the save holds the committed state)
   mtp_before_step(ids, pos, slot, ss, verify);
   // the step's host arrays
   M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
@@ -509,7 +509,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   run_step();
   if (vcert_ && cert_stat_) cert_note();
   tok_tail();  // *opt* logit_bias / tok_lp: before anything draws from the rows
-  ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
+  ci_pts_.clear();  // (server.checkpoint_inside: the saves' copies are queued)
   const bool img = nv_ > 0;
   nv_ = 0, vemb_ = nullptr, vrows_.clear();
   if (verify) {  // the replayed records are in the states; the new rows wait for commit()
@@ -665,7 +665,7 @@ void Engine::run_step() {
   if (tap_rows_.empty() && !sync_mode()) {
     // (server.checkpoint_inside: a step with a save inside runs eagerly or in lanes — never the decode path's graph,
     // whose key does not hold the split)
-    if (!nv_ && ci_id_ < 0 &&
+    if (!nv_ && ci_pts_.empty() &&
         decode_path(M, dec_kind, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, kDecMaxRows)) &&
         M <= kDecMaxRows) {
       mode = kDec;
@@ -756,14 +756,18 @@ void Engine::run_step() {
       lss_.push_back(0), lss_.push_back(n);
       lane_maxpos_.push_back(pos_bucket(pos_[o + n - 1], c_.ctx + kSlack));
     }
-  if (ci_id_ >= 0) {  // server.checkpoint_inside: the GDP core call holding the saved row (a lane, else the step)
-    ci_lo_ = 0, ci_hi_ = M;
-    if (mode == kLanes)
-      for (int k = 0; k < lanes_.n(); k++)
-        if (ci_row_ >= lanes_.off(k) && ci_row_ < lanes_.off(k) + lanes_.rows(k))
-          ci_lo_ = lanes_.off(k), ci_hi_ = lanes_.off(k) + lanes_.rows(k);
+  if (!ci_pts_.empty()) {  // server.checkpoint_inside: the GDP core call holding each saved row (a lane, else the step)
     lss_.resize(2 * kMaxLanes, 0);
-    lss_.insert(lss_.end(), {0, ci_row_ - ci_lo_, 0, ci_hi_ - ci_row_});  // (the two pieces' seq_start)
+    for (size_t i = 0; i < ci_pts_.size(); i++) {
+      CiPt& p = ci_pts_[i];
+      p.lo = 0, p.hi = M;
+      if (mode == kLanes)
+        for (int k = 0; k < lanes_.n(); k++)
+          if (p.row >= lanes_.off(k) && p.row < lanes_.off(k) + lanes_.rows(k))
+            p.lo = lanes_.off(k), p.hi = lanes_.off(k) + lanes_.rows(k);
+      const int a = i && ci_pts_[i - 1].lo == p.lo ? ci_pts_[i - 1].row : p.lo;  // (the piece before: from the call's
+      lss_.insert(lss_.end(), {0, p.row - a, 0, p.hi - p.row});                  // start or the previous save in it)
+    }
   }
   // inputs: the decode-size row arrays for M ≤ 128, else the prefill-size ones
   const bool small = M <= kDecMaxRows;
@@ -1175,32 +1179,50 @@ long Engine::last_load(int slot, int id) {
 // server.checkpoint_inside: this step's save (model.h ckpt_inside). Refused — buffer q.id emptied — unless the step is
 // a prompt piece of q.slot's sequence alone with P146 and d (q.at rounded down to kCiAlign) lies in its rows'
 // positions [max(1, p0), end) (d = p0: the state as the step finds it, ckpt_save alone). Qwen3.8's form.
-void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prefill,
-                      bool verify) {
-  const long d = q.at - q.at % kCiAlign;
-  const bool one = slot.size() == 1 && slot[0] == q.slot;
-  const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
-  last_.erase(q.id);
-  if (!(one && prefill && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
-      !cache_->ckpt_save(q.slot, q.id, d, s_)) {
-    cache_->ckpt_drop(q.id);
-    return;
+// Several requests (last_ckpts, Mistral 5 Flash's form): each as alone, in order — points ascending, one buffer each
+// (a point not past the previous saved one, or past kCiMax: refused).
+void Engine::ckpt_inside_n(int slot, const std::vector<long>& at, const std::vector<int>& id) {
+  ci_req_.clear(), ci_done_.clear();
+  if (at.size() != id.size()) qlog::fail("ckpt", "inside: %zu points, %zu buffers", at.size(), id.size());
+  for (size_t i = 0; i < at.size(); i++) ci_req_.push_back(CiReq{slot, at[i], id[i]});
+}
+
+void Engine::ci_begin(const std::vector<CiReq>& qs, const std::vector<int>& pos, const std::vector<int>& slot,
+                      bool prefill, bool verify) {
+  long prev = -1;
+  for (const CiReq& q : qs) {
+    const long d = q.at - q.at % kCiAlign;
+    const bool one = q.slot >= 0 && slot.size() == 1 && slot[0] == q.slot;
+    const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
+    if (q.id >= 0) last_.erase(q.id);
+    if (!(one && prefill && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end && d > prev &&
+          int(ci_pts_.size()) < kCiMax) ||
+        !cache_->ckpt_save(q.slot, q.id, d, s_)) {
+      if (q.id >= 0) cache_->ckpt_drop(q.id);
+      ci_done_.push_back(-1);
+      continue;
+    }
+    ci_done_.push_back(d), prev = d;
+    if (d > p0) ci_slot_ = q.slot, ci_pts_.push_back(CiPt{q.id, int(d - p0), 0, 0});
   }
-  ci_done_ = d;
-  if (d > p0) ci_id_ = q.id, ci_slot_ = q.slot, ci_row_ = int(d - p0);
 }
 
 bool Engine::ci_at(const PCtx& c) const {
-  if (ci_id_ < 0 || ci_row_ < c.r0 || ci_row_ >= c.r0 + c.n) return false;
-  if (c.r0 != ci_lo_ || c.r0 + c.n != ci_hi_)
-    qlog::fail("ckpt", "inside: a GDP call of rows [%d, %d), the save planned in [%d, %d)", c.r0, c.r0 + c.n, ci_lo_,
-               ci_hi_);
-  return true;
+  bool in = false;
+  for (const CiPt& p : ci_pts_) {
+    if (p.row < c.r0 || p.row >= c.r0 + c.n) continue;
+    if (c.r0 != p.lo || c.r0 + c.n != p.hi)
+      qlog::fail("ckpt", "inside: a GDP call of rows [%d, %d), the save planned in [%d, %d)", c.r0, c.r0 + c.n, p.lo,
+                 p.hi);
+    in = true;
+  }
+  return in;
 }
 
-void Engine::ci_copy(int gl, cudaStream_t s) {
-  uint8_t* dst = cache_->ckpt_state(ci_id_, k_gdp_, gl);
-  if (!dst) qlog::fail("ckpt", "inside: buffer %d holds no GDP state of layer %d", ci_id_, gl);
+void Engine::ci_copy(int gl, int i, cudaStream_t s) {
+  const int id = ci_pts_.at(i).id;
+  uint8_t* dst = cache_->ckpt_state(id, k_gdp_, gl);
+  if (!dst) qlog::fail("ckpt", "inside: buffer %d holds no GDP state of layer %d", id, gl);
   CUDA_CHECK(cudaMemcpyAsync(dst, cache_->state(k_gdp_, gl).page(ci_slot_, 0), gdp_state_bytes(g_heads_),
                              cudaMemcpyDeviceToDevice, s));
 }

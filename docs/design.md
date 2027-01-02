@@ -144,6 +144,9 @@ and rounded once in the write.
   the index keys' 64-token rows): each DeltaProduct core call splits at that row and its state is copied between the
   pieces; every other cache is one row a position. The step is not cut in two, so a cold prompt reads one step fewer
   (first token 8K 1.35 → 1.25 s, 16K 2.46 → 2.33 s); a restore there plus the rest gives the cold read's logits.
+  A lone prompt's last piece is one LAST step that saves every point it holds inside it (the engine call
+  `last_ckpts`: P146's len − 1,024 point and the prompt-end point), not a fill to the prompt-end point and a step of
+  the 1 … 64 rows past it (that short step read most of the routed experts: 51–66 ms TP2, 87–91 ms TP1).
 - Rollback after a verify: the DSA rows are addressed by absolute position, and the DeltaProduct layers commit the
   accepted rows from their records. Nothing is recomputed.
 - **Memory**: the step CUDA graphs up to 128 (least recently used out), reserved at start; new requests wait while a

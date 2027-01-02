@@ -82,6 +82,7 @@ constexpr int kTreePath = kMaxSeqRows;
 static_assert(kTreePath == kDsaTreePath, "kernels/dsa DsaTree's path entries");
 constexpr int kDecMaxRows = 128;  // a decode-kind step's rows (kernels' dec limit)
 constexpr int kMaxLanes = 16;
+constexpr int kCiMax = 4;     // server.checkpoint_inside: saves inside one step at most (last_ckpts)
 constexpr int kCiAlign = 64;  // server.checkpoint_inside: the saved point's multiple (an indexer-key row's tokens)
 
 // one sequence's new rows for the drafter: positions pos0 … pos0 + n − 1, their hidden at rows row … (model/mtp.h's
@@ -219,8 +220,20 @@ class Engine {
   // entries, the drafter's KV and keys — the drafter feeds each row with the token after it: row d − 1 gets the token
   // at d, as a fill ending at d with next [token at d]): the rows below d stay where they are — the bytes a fill ending
   // at d leaves, so a restore there reads on as the cold read.
-  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}, ci_done_ = -1; }
-  long ckpt_inside_done() const { return ci_done_; }
+  // ckpt_inside_n (the binding's last_ckpts — Mistral 5 Flash's form): the same at several points of one step
+  // (ascending, at most kCiMax) — each GDP core call split at every saved row it holds, the state copied at each;
+  // ckpt_inside_done_n: each one's d or −1. ckpt_inside(-1, …) clears a request a throw left.
+  void ckpt_inside(int slot, long at, int id) {
+    ci_req_.clear(), ci_done_.clear();
+    if (slot >= 0) ci_req_.push_back(CiReq{slot, at, id});
+  }
+  void ckpt_inside_n(int slot, const std::vector<long>& at, const std::vector<int>& id);
+  long ckpt_inside_done() const { return ci_done_.empty() ? -1 : ci_done_[0]; }
+  std::vector<long> ckpt_inside_done_n(size_t n) const {
+    std::vector<long> v = ci_done_;
+    v.resize(n, -1);
+    return v;
+  }
 
   // ---- what the drafter (model/mtp, the mtp stream) reads from the target --------------------------------------------
   // hidden(): the step's final-norm rows [M][3072] bf16 (the readout read + norm: the lm_head input, every row of the
@@ -563,20 +576,26 @@ class Engine {
   std::vector<int> lss_, lane_maxpos_;
   std::vector<long> hist_;
   std::vector<int> vslots_, vp0_, vn_;  // the last verify step's sequences (commit)
-  // server.checkpoint_inside (ckpt_inside): the request for the next step; this step's save — buffer ci_id_ (−1: none)
-  // of slot ci_slot_ at step row ci_row_ (> 0), inside the GDP core call of rows [ci_lo_, ci_hi_) (a lane, else the
-  // step); the two pieces' seq_start {0, ci_row_ − ci_lo_}, {0, ci_hi_ − ci_row_} at d_lss_ + 2 · kMaxLanes (+ 2)
+  // server.checkpoint_inside (ckpt_inside / ckpt_inside_n): the requests for the next step; this step's saves ci_pts_
+  // (ascending rows; empty: none) of slot ci_slot_ — buffer id at step row row (> 0), inside the GDP core call of rows
+  // [lo, hi) (a lane, else the step). Save i's pieces' seq_start at d_lss_ + 2 · kMaxLanes + 4 i: {0, rows from the
+  // call's start or the previous save in it to row} (+ 2: {0, hi − row}, the call's rest after its last save)
   struct CiReq {
     int slot = -1;
     long at = 0;
     int id = -1;
   };
-  CiReq ci_req_;
-  long ci_done_ = -1;
-  int ci_id_ = -1, ci_slot_ = -1, ci_row_ = 0, ci_lo_ = 0, ci_hi_ = 0;
-  void ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prefill, bool verify);
-  bool ci_at(const PCtx& c) const;      // this GDP core call holds the saved row
-  void ci_copy(int gdp_layer, cudaStream_t s);  // the slot's live GDP state blob → the buffer's
+  struct CiPt {
+    int id = -1, row = 0, lo = 0, hi = 0;
+  };
+  std::vector<CiReq> ci_req_;
+  std::vector<long> ci_done_;
+  std::vector<CiPt> ci_pts_;
+  int ci_slot_ = -1;
+  void ci_begin(const std::vector<CiReq>& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prefill,
+                bool verify);
+  bool ci_at(const PCtx& c) const;      // this GDP core call holds a saved row
+  void ci_copy(int gdp_layer, int i, cudaStream_t s);  // the slot's live GDP state blob → save i's buffer
   std::string info_, desc_;
   // memory (DeepSeek-V4.1's form): the warm-up's graphs and what they took, the captures logged
   size_t warm_graphs_ = 0;

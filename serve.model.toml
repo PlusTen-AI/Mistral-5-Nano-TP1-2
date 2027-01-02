@@ -37,7 +37,11 @@ memory_idle_reclaim_s = 60
 # fill_ckpt, at a multiple of 64 — the indexer keys' 64-token rows — every GDP core call split there, its state copied
 # between the pieces, same bits) instead of ending the fill there: a cold prompt's 8192-row chunk is no longer cut at
 # P146's len − 1024 point — C–D 12-18, one load, off / on by request, engine calls slot reset → first token: 8K
-# 1,348–1,354 → 1,245–1,246 ms, 16K 2,419–2,491 → 2,306–2,345 ms; restored there + the rest: the cold read's logits
+# 1,348–1,354 → 1,245–1,246 ms, 16K 2,419–2,491 → 2,306–2,345 ms; restored there + the rest: the cold read's logits.
+# With the binding's last_ckpts (1.2.29, Mistral 5 Flash's form) a lone prompt's last piece is one LAST step that saves
+# its points inside it (P146's len − 1024 and the prompt-end point) — not a fill to the prompt-end point and a step of
+# the 1 … 64 rows past it: A–B 01-02, served cold 8K (client on A) TP2 0.887 → 0.834 s, TP1 1.438 → 1.360 s (the
+# 64-row step was 51–66 / 87–91 ms); every probe's last-row top-20 logprobs equal, cold = restored
 checkpoint_inside = true
 # short prompts read together share prefill calls (serve.toml server.prefill_pack; prompts of at most 256 tokens:
 # server/model.py PACK_MAX_POS — below the DSA position split's first page a prompt row has the same bits whatever rows

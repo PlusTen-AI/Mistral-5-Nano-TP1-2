@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.29 — 2027-01-02
+- speed: first token: a cold prompt's last piece is one step that saves its checkpoints inside it (the engine's last_ckpts, Flash's form) — not a fill and a step of the last 1 … 64 rows: served cold 8K TP2 0.887 → 0.834 s, TP1 1.438 → 1.360 s, 32K −49 / −74 ms — the same bits
+- image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.28 — 2027-01-02
 - speed: prefill: the experts' prompt kernel runs warp-specialized — a producer warpgroup feeds the math warps through mbarriers, no block-wide barrier a stage (P2914 moe_pf_fw, −10 % TP2 / −13 % a call TP1) — and prompt attention loads each key row with one bulk copy (P2979 dsa_pfr_bulk); an 8K chunk TP2 825 → 781 ms, TP1 1,382 → 1,320 ms, the same bits
 - image `m5n-plus:24dbfe0c` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

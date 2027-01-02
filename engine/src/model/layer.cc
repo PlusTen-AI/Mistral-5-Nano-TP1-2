@@ -537,13 +537,21 @@ void Engine::build_program() {
         } else if (verify_) {
           GdpRec* const* rc = d_grec_ + size_t(B.gi) * S;
           gdp_verify(B.g.core, in, core, st, rc, rc, d_npend_, q.ss, q.B, c.n, c.s);
-        } else if (ci_at(c)) {  // server.checkpoint_inside: the rows before the saved one, the state into the buffer,
-          const int a = ci_row_ - c.r0;  // the rest (one sequence: its state is st[0])
-          const int* ps = d_lss_ + 2 * kMaxLanes;
-          if (a) gdp_forward(GdpKind::prefill, B.g.core, in, core, st, ps, 1, a, c.s, nullptr, d_pos_ + c.r0);
-          ci_copy(B.gi, c.s);
-          gdp_forward(GdpKind::prefill, B.g.core, gdp_in(b.Y + size_t(ci_row_) * g_n_, g_n_, g_heads_),
-                      b.CORE + size_t(ci_row_) * g_core_, st, ps + 2, 1, c.n - a, c.s, nullptr, d_pos_ + ci_row_);
+        } else if (ci_at(c)) {  // server.checkpoint_inside: the rows before each saved one, the state into its
+          const int* ps = d_lss_ + 2 * kMaxLanes;  // buffer, then the rest (one sequence: its state is st[0])
+          auto piece = [&](int r, int n, const int* pss) {
+            gdp_forward(GdpKind::prefill, B.g.core, gdp_in(b.Y + size_t(r) * g_n_, g_n_, g_heads_),
+                        b.CORE + size_t(r) * g_core_, st, pss, 1, n, c.s, nullptr, d_pos_ + r);
+          };
+          int r = c.r0, last = -1;
+          for (int i = 0; i < int(ci_pts_.size()); i++) {
+            const int row = ci_pts_[i].row;
+            if (row < c.r0 || row >= c.r0 + c.n) continue;
+            if (row > r) piece(r, row - r, ps + 4 * i);
+            ci_copy(B.gi, i, c.s);
+            r = row, last = i;
+          }
+          piece(r, c.r0 + c.n - r, ps + 4 * last + 2);
         } else {
           const bool t = tapping(c);
           gdp_forward(prefill_ ? GdpKind::prefill : GdpKind::dec, B.g.core, in, core, st, q.ss, q.B, c.n, c.s,

@@ -3,8 +3,9 @@
 (restore + the rows past it) give the same bits; so do the other step forms of the same tokens (lanes ≥ 1,024 rows,
 eager < 1,024, the decode path ≤ 64). GPU, one load; world 2 (tools/tp2.sh: both ranks make the same calls, rank 0
 compares and prints). Flash's engine/tests/warm_check.py (2027-01-01 m5f-warm: P4861 / P4887 gdp_owo ran only in
-lanes plans with SP — a prompt row's bits depended on its step form) in Nano's server form: no last_ckpts, so a cold
-prompt is the 8,192 chunk, a fill to the prompt-end point (CKPT_ALIGN) saved there, then the rows past it.
+lanes plans with SP — a prompt row's bits depended on its step form) in Nano's server form before last_ckpts (1.2.29:
+a lone prompt's last piece is one LAST step saving its points inside it): a cold prompt is the 8,192 chunk, a fill to
+the prompt-end point (CKPT_ALIGN) saved there, then the rows past it.
 Groups that must hash the same (last-row logits):
   4129  lanes one step · 4096 + 33 (decode path)
   9120  cold (8192 + eager 896, saved at 9088, + 32) · warm (restore 9088 + 32) · lanes 7168 + 1952 · 8192 + eager 928
